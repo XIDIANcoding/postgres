@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PostgreSQL 8K页面、MVCC版本链、数据膨胀与VACUUM两遍扫描全景图</title>
+    <style>
+        :root {
+            --bg-body: #0b0f19;
+            --bg-card: #151d2e;
+            --bg-card-sub: #1e293b;
+            --border: #334155;
+            --primary: #38bdf8;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --danger: #f87171;
+            --purple: #c084fc;
+            --text-main: #f8fafc;
+            --text-sub: #94a3b8;
+            --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: var(--bg-body);
+            color: var(--text-main);
+            padding: 20px;
+            line-height: 1.5;
+        }
+
+        .header-title {
+            text-align: center;
+            margin-bottom: 24px;
+            padding: 16px;
+            background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+        }
+
+        .header-title h1 {
+            font-size: 24px;
+            color: var(--primary);
+            margin-bottom: 6px;
+        }
+
+        .header-title p {
+            font-size: 14px;
+            color: var(--text-sub);
+        }
+
+        /* 核心分栏布局 */
+        .main-layout {
+            display: grid;
+            grid-template-columns: 420px 1fr;
+            gap: 20px;
+            align-items: start;
+        }
+
+        @media (max-width: 1100px) {
+            .main-layout {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 18px;
+            margin-bottom: 20px;
+        }
+
+        .card-header {
+            font-size: 16px;
+            font-weight: 700;
+            color: var(--primary);
+            border-bottom: 2px solid var(--border);
+            padding-bottom: 8px;
+            margin-bottom: 14px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .tag {
+            font-size: 11px;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-family: var(--font-mono);
+            font-weight: bold;
+        }
+        .tag-blue { background: rgba(56, 189, 248, 0.15); color: var(--primary); border: 1px solid var(--primary); }
+        .tag-green { background: rgba(74, 222, 128, 0.15); color: var(--success); border: 1px solid var(--success); }
+        .tag-yellow { background: rgba(251, 191, 36, 0.15); color: var(--warning); border: 1px solid var(--warning); }
+        .tag-red { background: rgba(248, 113, 113, 0.15); color: var(--danger); border: 1px solid var(--danger); }
+        .tag-purple { background: rgba(192, 132, 252, 0.15); color: var(--purple); border: 1px solid var(--purple); }
+
+        /* 左侧 8K 页面精细化结构图 */
+        .page-box {
+            border: 2px solid #38bdf8;
+            border-radius: 8px;
+            background: #090d16;
+            overflow: hidden;
+            font-family: var(--font-mono);
+            font-size: 12px;
+        }
+
+        .pb-header {
+            background: #1e3a8a;
+            color: #fff;
+            padding: 10px 12px;
+            border-bottom: 1px dashed var(--primary);
+        }
+
+        .pb-itemids {
+            background: #1e293b;
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .itemid-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 4px 6px;
+            margin: 4px 0;
+            background: #0f172a;
+            border-radius: 4px;
+            border-left: 3px solid var(--primary);
+        }
+
+        .pb-freespace {
+            background: repeating-linear-gradient(45deg, #1e293b, #1e293b 8px, #0f172a 8px, #0f172a 16px);
+            padding: 24px 12px;
+            text-align: center;
+            color: var(--success);
+            font-weight: bold;
+            border-top: 1px dashed var(--success);
+            border-bottom: 1px dashed var(--success);
+        }
+
+        .pb-tuples {
+            background: #1e293b;
+            padding: 10px 12px;
+        }
+
+        .tuple-item {
+            background: #0f172a;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            padding: 6px 8px;
+            margin: 4px 0;
+            font-size: 11px;
+        }
+
+        /* 右侧 DML 演进卡片 */
+        .dml-step {
+            background: var(--bg-card-sub);
+            border-radius: 8px;
+            padding: 14px;
+            margin-bottom: 14px;
+            border: 1px solid var(--border);
+        }
+
+        .dml-sql {
+            background: #000;
+            color: var(--success);
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-family: var(--font-mono);
+            font-size: 13px;
+            margin-bottom: 8px;
+            border: 1px solid #334155;
+        }
+
+        /* 版本链直观图示 */
+        .chain-view {
+            background: #090d16;
+            border: 1px solid #475569;
+            border-radius: 6px;
+            padding: 10px;
+            margin: 8px 0;
+            font-family: var(--font-mono);
+            font-size: 12px;
+        }
+
+        .chain-node {
+            display: inline-flex;
+            align-items: center;
+            background: #1e293b;
+            padding: 4px 8px;
+            border-radius: 4px;
+            margin: 2px 0;
+        }
+
+        .chain-arrow {
+            color: var(--warning);
+            font-weight: bold;
+            margin: 0 6px;
+        }
+
+        /* 性能影响警告条 */
+        .perf-warning {
+            background: rgba(248, 113, 113, 0.1);
+            border-left: 4px solid var(--danger);
+            padding: 8px 12px;
+            font-size: 12px;
+            color: #fca5a5;
+            margin-top: 8px;
+            border-radius: 0 4px 4px 0;
+        }
+
+        .perf-warning strong {
+            color: var(--danger);
+        }
+
+        .vacuum-step {
+            background: #090d16;
+            border: 1px solid #475569;
+            border-radius: 6px;
+            padding: 12px;
+            margin-bottom: 10px;
+        }
+
+        .vacuum-step h4 {
+            color: var(--primary);
+            font-size: 13px;
+            margin-bottom: 6px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="header-title">
+        <h1>PostgreSQL 8K页面、MVCC版本链、数据膨胀与VACUUM两遍扫描</h1>
+        <p>左侧：8KB Page 物理布局模型 ｜ 右侧：DML 驱动的版本链膨胀演进 ＆ VACUUM 空间回收全景</p>
+    </div>
+
+    <div class="main-layout">
+
+        <!-- ==================== 左侧：8K 页面物理布局 ==================== -->
+        <div class="left-col">
+            <div class="card" style="position: sticky; top: 20px;">
+                <div class="card-header">
+                    <span>8KB 页面（Heap Page）物理布局</span>
+                    <span class="tag tag-blue">对开生长模型</span>
+                </div>
+
+                <div class="page-box">
+                    <!-- PageHeader -->
+                    <div class="pb-header">
+                        <strong>[1] PageHeaderData (24 字节)</strong>
+                        <div style="font-size: 11px; color: #cbd5e1; margin-top: 2px;">
+                            • <code>pd_lsn</code> (8B): WAL 刷盘点<br>
+                            • <code>pd_lower</code>: 行指针数组末尾 (向下生长 ↓)<br>
+                            • <code>pd_upper</code>: 元组数据顶端 (向上生长 ↑)
+                        </div>
+                    </div>
+
+                    <!-- ItemId Array -->
+                    <div class="pb-itemids">
+                        <div style="color: var(--primary); font-weight: bold; margin-bottom: 4px;">
+                            [2] 行指针数组 (ItemIdData, 每个 4B) ↓
+                        </div>
+                        <div class="itemid-row">
+                            <span>Offset 1</span>
+                            <span class="tag tag-blue">LP_NORMAL (指向 Tuple A)</span>
+                        </div>
+                        <div class="itemid-row">
+                            <span>Offset 2</span>
+                            <span class="tag tag-yellow">LP_REDIRECT (HOT重定向至3)</span>
+                        </div>
+                        <div class="itemid-row">
+                            <span>Offset 3</span>
+                            <span class="tag tag-red">LP_DEAD (已死亡待清理)</span>
+                        </div>
+                        <div class="itemid-row" style="opacity: 0.6; border-left-color: var(--success);">
+                            <span>Offset 4</span>
+                            <span class="tag tag-green">LP_UNUSED (空闲槽位)</span>
+                        </div>
+                    </div>
+
+                    <!-- Free Space -->
+                    <div class="pb-freespace">
+                        <div>↓ pd_lower</div>
+                        <div style="margin: 4px 0;">[3] 可用空闲空间池 (Free Space)</div>
+                        <div style="font-size: 11px; color: #cbd5e1; font-weight: normal;">
+                            大小 = pd_upper - pd_lower<br>(新行指针与新数据相向挤压)
+                        </div>
+                        <div>↑ pd_upper</div>
+                    </div>
+
+                    <!-- Tuple Data -->
+                    <div class="pb-tuples">
+                        <div style="color: var(--warning); font-weight: bold; margin-bottom: 4px;">
+                            [4] 元组数据存储区 (从页尾向上生长 ↑)
+                        </div>
+                        <div class="tuple-item" style="border-left: 3px solid var(--success);">
+                            <strong>Tuple 1 (Live)</strong>: xmin=500, xmax=0, ctid=(1,1)<br>
+                            <code>data: id=1, name='Alice', balance=100</code>
+                        </div>
+                        <div class="tuple-item" style="border-left: 3px solid var(--danger); background: rgba(248,113,113,0.05);">
+                            <strong>Tuple 2 (Dead)</strong>: xmin=500, xmax=505 (已提交), ctid=(1,2)<br>
+                            <code>data: id=2, name='Bob' (旧数据已失效)</code>
+                        </div>
+                    </div>
+                </div>
+
+                <div style="margin-top: 14px; font-size: 12px; color: var(--text-sub);">
+                    <strong style="color: var(--text-main);">门牌号与数据解耦核心原理：</strong><br>
+                    外部索引中只记录 <code>(Page, Offset)</code> 门牌号。当数据发生变更时，只要行指针通过 <code>LP_REDIRECT</code> 做路标，外部索引就完全不需要做任何修改！
+                </div>
+            </div>
+        </div>
+
+        <!-- ==================== 右侧：DML 演进、版本链、膨胀与 VACUUM ==================== -->
+        <div class="right-col">
+
+            <!-- 模块 1：DML 演变与数据膨胀 -->
+            <div class="card">
+                <div class="card-header">
+                    <span>1. DML 驱动的版本链膨胀与性能劣化过程</span>
+                    <span class="tag tag-yellow">MVCC 物理演变</span>
+                </div>
+
+                <!-- 步骤 1 -->
+                <div class="dml-step">
+                    <div class="dml-sql">① INSERT INTO users VALUES (1, 'Alice', 100); -- (txid=500)</div>
+                    <div class="chain-view">
+                        <span class="chain-node" style="border: 1px solid var(--purple);">索引 idx_id (1)</span>
+                        <span class="chain-arrow">&rarr; TID=(1,1) &rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--primary);">Page 1 [Offset 1: LP_NORMAL]</span>
+                        <span class="chain-arrow">&rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--success);">Tuple v1 (xmin=500, xmax=0) [LIVE]</span>
+                    </div>
+                    <div style="font-size: 12px; color: var(--text-sub);">
+                        状态说明：初始化插入。索引直接指向 Offset 1，数据页内利用率健康，无膨胀。
+                    </div>
+                </div>
+
+                <!-- 步骤 2 -->
+                <div class="dml-step">
+                    <div class="dml-sql">② UPDATE users SET balance = 200 WHERE id = 1; -- (txid=505, 触发 HOT)</div>
+                    <div class="chain-view">
+                        <span class="chain-node" style="border: 1px solid var(--purple);">索引 idx_id (1)</span>
+                        <span class="chain-arrow">&rarr; 依然指向 (1,1) &rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--danger);">[Offset 1: Tuple v1 (DEAD, xmax=505)]</span>
+                        <span class="chain-arrow">&rarr; ctid=(1,2) &rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--success);">[Offset 2: Tuple v2 (xmin=505)] [LIVE]</span>
+                    </div>
+                    <div style="font-size: 12px; color: var(--text-sub);">
+                        状态说明：未修改索引列且同页有空间，触发 <strong>HOT 优化</strong>。索引完全不改，通过 <code>ctid</code> 链条顺跳。
+                    </div>
+                </div>
+
+                <!-- 步骤 3 -->
+                <div class="dml-step">
+                    <div class="dml-sql">③ 连续多次 UPDATE (balance 改为 300 &rarr; 400)... -- (产生长版本链)</div>
+                    <div class="chain-view">
+                        <span class="chain-node" style="border: 1px solid var(--purple);">索引 idx_id (1)</span>
+                        <span class="chain-arrow">&rarr; (1,1) &rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--warning);">[Offset 1: LP_REDIRECT &rarr; 2]</span>
+                        <span class="chain-arrow">&rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--danger);">[Offset 2: v2 (DEAD)]</span>
+                        <span class="chain-arrow">&rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--danger);">[Offset 3: v3 (DEAD)]</span>
+                        <span class="chain-arrow">&rarr;</span>
+                        <span class="chain-node" style="border: 1px solid var(--success);">[Offset 4: v4 (LIVE)]</span>
+                    </div>
+                    <div class="perf-warning">
+                        <strong>⚠️ 性能劣化 1【HOT 链变长 & 页面有效密度暴跌】：</strong><br>
+                        • 每次查 <code>id=1</code> 都必须在内存中遍历死元组链条（v1&rarr;v2&rarr;v3&rarr;v4），增加 CPU 消耗。<br>
+                        • 单页内有效数据占比大幅下降（死元组占 75% 空间），导致 <strong>Seq Scan 产生多倍物理 I/O，Buffer Cache 严重污染</strong>。
+                    </div>
+                </div>
+
+                <!-- 步骤 4 -->
+                <div class="dml-step">
+                    <div class="dml-sql">④ UPDATE users SET balance = 500 WHERE id = 1; -- (Page 1 空间耗尽，跨页修改)</div>
+                    <div class="chain-view">
+                        <div style="margin-bottom: 6px;">
+                            <span style="color: var(--danger); font-weight: bold;">[HOT 彻底失效]</span> Page 1 无法容纳新版本，被迫写入 Page 2 (Offset 1)
+                        </div>
+                        <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                            <span class="chain-node" style="border: 1px solid var(--purple);">索引项 1 &rarr; 指向 (Page 1, Offset 1) [旧版本]</span>
+                            <span class="chain-node" style="border: 1px solid var(--purple); background: #3b0764;">索引项 2 &rarr; 指向 (Page 2, Offset 1) [新版本]</span>
+                        </div>
+                    </div>
+                    <div class="perf-warning">
+                        <strong>⚠️ 性能劣化 2【HOT 失效导致写放大与索引膨胀】：</strong><br>
+                        • <strong>写放大</strong>：必须为该表上的<strong>所有二级索引</strong>都插入一条新索引项，产生跨页 I/O。<br>
+                        • <strong>索引膨胀</strong>：B-Tree 索引页面分裂变大，深度加深，范围扫描效率断崖式下跌。<br>
+                        • <strong>Index-Only Scan 失效</strong>：Page 1 和 Page 2 均因含有未清理的死元组，无法标记 <code>all-visible</code>，被迫每次都回表！
+                    </div>
+                </div>
+            </div>
+
+            <!-- 模块 2：VACUUM 两遍全表扫描机制 -->
+            <div class="card">
+                <div class="card-header">
+                    <span>2. VACUUM 空间回收全流程（两遍扫描机制）</span>
+                    <span class="tag tag-green">Two-Pass Scan 详解</span>
+                </div>
+
+                <div style="font-size: 13px; color: var(--text-sub); margin-bottom: 12px;">
+                    为什么必须两遍扫描？因为数据库必须保证绝对安全：<strong>绝不能存在某个索引项指向一个已经被复用（LP_UNUSED）的堆行指针</strong>。
+                </div>
+
+                <!-- VACUUM Pass 1 -->
+                <div class="vacuum-step">
+                    <h4>
+                        <span class="tag tag-blue">第 1 遍扫描</span>
+                        堆表扫描、页面修剪与冻结 (Heap Scan, Pruning & Freezing)
+                    </h4>
+                    <div style="font-size: 12px; color: #cbd5e1; line-height: 1.6;">
+                        1. <strong>页内擦除</strong>：清理 <code>xmax < OldestXmin</code> 的死元组（v1, v2, v3），将元组物理字节从页尾擦除并碎片整理，空间合并回空闲池；<br>
+                        2. <strong>行指针标记</strong>：将行指针 Offset 1, 2, 3 标为 <strong><code>LP_DEAD</code></strong>（暂时保留门牌号）；<br>
+                        3. <strong>收集死 TID</strong>：将 <code>(1,1), (1,2), (1,3)</code> 存入内存中的 <strong><code>TidStore</code></strong>（受 <code>maintenance_work_mem</code> 限制）；<br>
+                        4. <strong>元组冻结 (Freeze)</strong>：对老旧 XID 标记 <code>HEAP_XMIN_FROZEN</code>，防止事务回卷。
+                    </div>
+                </div>
+
+                <!-- VACUUM Index Pass -->
+                <div class="vacuum-step">
+                    <h4>
+                        <span class="tag tag-purple">中间阶段</span>
+                        索引全量清理 (Index Vacuuming - ambulkdelete)
+                    </h4>
+                    <div style="font-size: 12px; color: #cbd5e1; line-height: 1.6;">
+                        1. 拿着 <code>TidStore</code> 中收集的死 TID 列表，全量扫描表上的<strong>每一个索引</strong>（B-Tree, GIN, GiST 等）；<br>
+                        2. 调用 <code>ambulkdelete</code> 接口，将指向这些死 TIDs 的<strong>索引项从索引树叶子节点中物理抹除</strong>；<br>
+                        3. 索引恢复紧凑，清除孤儿索引项（支持 Parallel Vacuum 并行加速）。
+                    </div>
+                </div>
+
+                <!-- VACUUM Pass 2 -->
+                <div class="vacuum-step">
+                    <h4>
+                        <span class="tag tag-green">第 2 遍扫描</span>
+                        堆表行指针收割与空间回缩 (Heap Reaping & Truncation)
+                    </h4>
+                    <div style="font-size: 12px; color: #cbd5e1; line-height: 1.6;">
+                        1. <strong>行指针释放</strong>：重新访问 Page 1，将 <code>LP_DEAD</code> 行指针正式改为 <strong><code>LP_UNUSED</code></strong>（此时新 INSERT 才能安全复用该 Offset！）；<br>
+                        2. <strong>更新 FSM 与 VM</strong>：更新空闲空间映射（FSM），将页面在可见性映射（VM）中置为 <code>all-visible</code>（<strong>恢复 Index-Only Scan 免回表能力</strong>）；<br>
+                        3. <strong>尾部截断 (Truncation)</strong>：若表尾存在连续全空数据页，尝试获取独占锁调用 <code>ftruncate()</code> 将物理磁盘空间归还给操作系统。
+                    </div>
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+</body>
+</html>
