@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PostgreSQL 核心内幕：8K页面、MVCC膨胀、VACUUM回收与HOT/Index-Only专题</title>
+    <style>
+        :root {
+            --bg-body: #0a0e17;
+            --bg-card: #131b2e;
+            --bg-subcard: #1c2640;
+            --border: #2e3d5e;
+            --primary: #38bdf8;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --danger: #f87171;
+            --purple: #c084fc;
+            --text-main: #f8fafc;
+            --text-sub: #94a3b8;
+            --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: var(--bg-body);
+            color: var(--text-main);
+            padding: 24px;
+            line-height: 1.5;
+        }
+
+        .deck-header {
+            max-width: 1400px;
+            margin: 0 auto 24px auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 16px;
+            background: linear-gradient(90deg, #1e293b 0%, #0f172a 100%);
+            padding: 16px 24px;
+            border-radius: 12px;
+            border: 1px solid var(--border);
+        }
+
+        .deck-header h1 {
+            font-size: 22px;
+            color: var(--primary);
+        }
+
+        .nav-tabs {
+            display: flex;
+            gap: 8px;
+        }
+
+        .nav-tab {
+            background: #0f172a;
+            border: 1px solid var(--border);
+            color: var(--text-sub);
+            padding: 8px 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 13px;
+            transition: all 0.2s;
+        }
+
+        .nav-tab:hover {
+            color: #fff;
+            border-color: var(--primary);
+        }
+
+        .nav-tab.active {
+            background: #1e3a8a;
+            color: #fff;
+            border-color: var(--primary);
+            box-shadow: 0 0 12px rgba(56, 189, 248, 0.3);
+        }
+
+        /* Slide Container */
+        .slide-deck {
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        .slide-page {
+            display: none;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 30px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.4);
+        }
+
+        .slide-page.active {
+            display: block;
+            animation: fadeIn 0.3s ease-in-out;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(6px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .slide-title-bar {
+            border-bottom: 2px solid var(--border);
+            padding-bottom: 12px;
+            margin-bottom: 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .slide-title-bar h2 {
+            font-size: 19px;
+            color: var(--primary);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .tag {
+            font-size: 11px;
+            padding: 3px 8px;
+            border-radius: 4px;
+            font-family: var(--font-mono);
+            font-weight: bold;
+        }
+        .tag-blue { background: rgba(56, 189, 248, 0.15); color: var(--primary); border: 1px solid var(--primary); }
+        .tag-green { background: rgba(74, 222, 128, 0.15); color: var(--success); border: 1px solid var(--success); }
+        .tag-yellow { background: rgba(251, 191, 36, 0.15); color: var(--warning); border: 1px solid var(--warning); }
+        .tag-red { background: rgba(248, 113, 113, 0.15); color: var(--danger); border: 1px solid var(--danger); }
+        .tag-purple { background: rgba(192, 132, 252, 0.15); color: var(--purple); border: 1px solid var(--purple); }
+
+        /* Slide 1 Grid */
+        .s1-grid {
+            display: grid;
+            grid-template-columns: 440px 1fr;
+            gap: 20px;
+        }
+        @media (max-width: 1100px) { .s1-grid { grid-template-columns: 1fr; } }
+
+        /* Page Layout Visual Box */
+        .page-box {
+            border: 2px solid #38bdf8;
+            border-radius: 8px;
+            background: #090d16;
+            overflow: hidden;
+            font-family: var(--font-mono);
+            font-size: 12px;
+        }
+
+        .pb-header {
+            background: #1e3a8a;
+            color: #fff;
+            padding: 10px 12px;
+            border-bottom: 1px dashed var(--primary);
+        }
+
+        .pb-itemids {
+            background: #1c2640;
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .itemid-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 4px 6px;
+            margin: 4px 0;
+            background: #090d16;
+            border-radius: 4px;
+            border-left: 3px solid var(--primary);
+        }
+
+        .pb-freespace {
+            background: repeating-linear-gradient(45deg, #1c2640, #1c2640 8px, #090d16 8px, #090d16 16px);
+            padding: 24px 12px;
+            text-align: center;
+            color: var(--success);
+            font-weight: bold;
+            border-top: 1px dashed var(--success);
+            border-bottom: 1px dashed var(--success);
+        }
+
+        .pb-tuples {
+            background: #1c2640;
+            padding: 10px 12px;
+        }
+
+        .tuple-item {
+            background: #090d16;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            padding: 6px 8px;
+            margin: 4px 0;
+            font-size: 11px;
+        }
+
+        /* DML Chain Box */
+        .dml-step {
+            background: var(--bg-subcard);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px 14px;
+            margin-bottom: 12px;
+        }
+
+        .dml-sql {
+            background: #000;
+            color: var(--success);
+            padding: 6px 10px;
+            border-radius: 4px;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            border: 1px solid #334155;
+            margin-bottom: 6px;
+        }
+
+        .chain-view {
+            background: #090d16;
+            border: 1px solid #334155;
+            border-radius: 6px;
+            padding: 8px 10px;
+            margin: 6px 0;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .chain-node {
+            background: #1e293b;
+            padding: 3px 6px;
+            border-radius: 4px;
+            display: inline-flex;
+            align-items: center;
+        }
+
+        .chain-arrow {
+            color: var(--warning);
+            font-weight: bold;
+        }
+
+        .perf-alert {
+            background: rgba(248, 113, 113, 0.08);
+            border-left: 3px solid var(--danger);
+            padding: 6px 10px;
+            font-size: 12px;
+            color: #fca5a5;
+            margin-top: 6px;
+            border-radius: 0 4px 4px 0;
+        }
+
+        /* Slide 2 VACUUM Process Cards */
+        .vac-flow-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 16px;
+        }
+        @media (max-width: 900px) { .vac-flow-grid { grid-template-columns: 1fr; } }
+
+        .vac-card {
+            background: var(--bg-subcard);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .vac-card-title {
+            font-size: 15px;
+            font-weight: bold;
+            color: var(--primary);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 8px;
+        }
+
+        /* Visual mini diagrams inside vacuum cards */
+        .mini-diagram-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            background: #090d16;
+            padding: 10px;
+            border-radius: 6px;
+            border: 1px solid #334155;
+            font-family: var(--font-mono);
+            font-size: 11px;
+        }
+
+        .mini-box {
+            background: #1e293b;
+            border-radius: 4px;
+            padding: 6px 8px;
+            border: 1px solid #475569;
+        }
+
+        .mini-box-title {
+            font-weight: bold;
+            color: var(--primary);
+            margin-bottom: 4px;
+            border-bottom: 1px solid #334155;
+            padding-bottom: 2px;
+        }
+
+        /* Slide 3 Deep Dive Grid */
+        .s3-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 20px;
+        }
+        @media (max-width: 900px) { .s3-grid { grid-template-columns: 1fr; } }
+
+        .topic-card {
+            background: var(--bg-subcard);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 18px;
+        }
+
+        .topic-header {
+            font-size: 16px;
+            font-weight: bold;
+            color: var(--primary);
+            margin-bottom: 12px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 8px;
+        }
+
+        .diagram-container {
+            background: #090d16;
+            border: 1px solid #334155;
+            border-radius: 6px;
+            padding: 12px;
+            margin: 10px 0;
+            font-family: var(--font-mono);
+            font-size: 12px;
+        }
+
+        .feature-list {
+            font-size: 13px;
+            color: #cbd5e1;
+            margin-top: 10px;
+            line-height: 1.7;
+            padding-left: 18px;
+        }
+
+        .feature-list li strong {
+            color: var(--primary);
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Deck Control Bar -->
+    <div class="deck-header">
+        <div>
+            <h1>PostgreSQL 核心架构与空间回收全景图</h1>
+            <p style="font-size: 13px; color: var(--text-sub);">演示幻灯片（3 页模式）：8K物理页 &bull; MVCC膨胀 &bull; VACUUM两遍扫描 &bull; HOT与Index-Only专题</p>
+        </div>
+        <div class="nav-tabs">
+            <button class="nav-tab active" onclick="switchSlide(0)">[第 1 页] 8K 页面与 MVCC 膨胀</button>
+            <button class="nav-tab" onclick="switchSlide(1)">[第 2 页] VACUUM 空间回缩流程</button>
+            <button class="nav-tab" onclick="switchSlide(2)">[第 3 页] HOT 与 Index-Only 专题</button>
+        </div>
+    </div>
+
+    <div class="slide-deck">
+
+        <!-- ==========================================
+             SLIDE 1: 8K 页面布局与 MVCC 数据膨胀
+             ========================================== -->
+        <div class="slide-page active" id="slide-0">
+            <div class="slide-title-bar">
+                <h2><span>PPT 1 / 3: 8KB 数据页物理结构 & MVCC 版本链演变与数据膨胀</span></h2>
+                <span class="tag tag-blue">存储底层与 DML 演变</span>
+            </div>
+
+            <div class="s1-grid">
+                <!-- 左列：8K 页面物理布局 -->
+                <div>
+                    <div style="font-weight: bold; margin-bottom: 8px; color: var(--primary);">8KB 数据页（Heap Page）物理对开模型</div>
+                    <div class="page-box">
+                        <div class="pb-header">
+                            <strong>[1] PageHeaderData (24 字节)</strong>
+                            <div style="font-size: 11px; color: #cbd5e1; margin-top: 2px;">
+                                • <code>pd_lower</code>: 行指针末端 (向下排 ↓) &bull; <code>pd_upper</code>: 元组顶端 (向上放 ↑)
+                            </div>
+                        </div>
+                        <div class="pb-itemids">
+                            <div style="color: var(--primary); font-weight: bold; margin-bottom: 4px;">
+                                [2] 行指针数组 (ItemId 门牌号, 固定 4B) ↓
+                            </div>
+                            <div class="itemid-row">
+                                <span>Offset 1</span>
+                                <span class="tag tag-blue">LP_NORMAL (指向 Tuple 1)</span>
+                            </div>
+                            <div class="itemid-row">
+                                <span>Offset 2</span>
+                                <span class="tag tag-yellow">LP_REDIRECT (HOT 重定向至 3)</span>
+                            </div>
+                            <div class="itemid-row">
+                                <span>Offset 3</span>
+                                <span class="tag tag-red">LP_DEAD (已死亡待清理)</span>
+                            </div>
+                            <div class="itemid-row" style="opacity: 0.6; border-left-color: var(--success);">
+                                <span>Offset 4</span>
+                                <span class="tag tag-green">LP_UNUSED (空闲可复用)</span>
+                            </div>
+                        </div>
+                        <div class="pb-freespace">
+                            <div>↓ pd_lower</div>
+                            <div>[3] 可用空闲空间池 (Free Space)</div>
+                            <div style="font-size: 11px; color: #cbd5e1; font-weight: normal;">
+                                pd_upper - pd_lower (新行指针与数据相向挤压)
+                            </div>
+                            <div>↑ pd_upper</div>
+                        </div>
+                        <div class="pb-tuples">
+                            <div style="color: var(--warning); font-weight: bold; margin-bottom: 4px;">
+                                [4] 元组数据存储区 (从页尾向上生长 ↑)
+                            </div>
+                            <div class="tuple-item" style="border-left: 3px solid var(--success);">
+                                <strong>Tuple 1 (Live)</strong>: xmin=500, xmax=0, ctid=(1,1)<br>
+                                <code>data: id=1, balance=100</code>
+                            </div>
+                            <div class="tuple-item" style="border-left: 3px solid var(--danger); background: rgba(248,113,113,0.05);">
+                                <strong>Tuple 2 (Dead)</strong>: xmin=500, xmax=505 (已提交), ctid=(1,2)<br>
+                                <code>data: id=2 (旧版本死元组)</code>
+                            </div>
+                        </div>
+                    </div>
+                    <div style="margin-top: 10px; font-size: 12px; color: var(--text-sub);">
+                        <strong>💡 门牌号解耦设计：</strong> 外部索引只存 <code>(Page, Offset)</code>。行指针不变，外部索引就无需改动。
+                    </div>
+                </div>
+
+                <!-- 右列：DML 演进与数据膨胀 -->
+                <div>
+                    <div style="font-weight: bold; margin-bottom: 8px; color: var(--primary);">DML 触发的 MVCC 版本链膨胀与性能劣化</div>
+
+                    <!-- 步骤 1 -->
+                    <div class="dml-step">
+                        <div class="dml-sql">① INSERT INTO users VALUES (1, 'Alice', 100); -- (txid=500)</div>
+                        <div class="chain-view">
+                            <span class="chain-node" style="border: 1px solid var(--purple);">外部索引 (id=1)</span>
+                            <span class="chain-arrow">&rarr; TID=(1,1) &rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--primary);">Offset 1 [LP_NORMAL]</span>
+                            <span class="chain-arrow">&rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--success);">Tuple v1 (xmin=500, xmax=0) [LIVE]</span>
+                        </div>
+                    </div>
+
+                    <!-- 步骤 2 -->
+                    <div class="dml-step">
+                        <div class="dml-sql">② UPDATE users SET balance = 200 WHERE id = 1; -- (HOT 更新，同页写入)</div>
+                        <div class="chain-view">
+                            <span class="chain-node" style="border: 1px solid var(--purple);">外部索引 (id=1)</span>
+                            <span class="chain-arrow">&rarr; 保持(1,1) &rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--danger);">[Offset 1: v1 (DEAD, xmax=505)]</span>
+                            <span class="chain-arrow">&rarr; ctid=(1,2) &rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--success);">[Offset 2: v2 (LIVE)]</span>
+                        </div>
+                    </div>
+
+                    <!-- 步骤 3 -->
+                    <div class="dml-step">
+                        <div class="dml-sql">③ 连续多次 UPDATE (balance 300 &rarr; 400)... -- (长版本链产生)</div>
+                        <div class="chain-view">
+                            <span class="chain-node" style="border: 1px solid var(--purple);">索引项</span>
+                            <span class="chain-arrow">&rarr; (1,1) &rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--warning);">[Offset 1: LP_REDIRECT]</span>
+                            <span class="chain-arrow">&rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--danger);">[Offset 2: v2 (死)]</span>
+                            <span class="chain-arrow">&rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--danger);">[Offset 3: v3 (死)]</span>
+                            <span class="chain-arrow">&rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--success);">[Offset 4: v4 (活)]</span>
+                        </div>
+                        <div class="perf-alert">
+                            <strong>⚠️ 性能劣化 1【HOT 链过长 & 页面有效密度暴跌】：</strong><br>
+                            查 <code>id=1</code> 需在内存中顺链遍历多条死元组；单页有效数据占比断崖式下跌，全表扫描 I/O 剧增，污染 Buffer Cache。
+                        </div>
+                    </div>
+
+                    <!-- 步骤 4 -->
+                    <div class="dml-step">
+                        <div class="dml-sql">④ UPDATE users SET balance = 500 WHERE id = 1; -- (Page 1 空间满，跨页写入)</div>
+                        <div class="chain-view">
+                            <span style="color: var(--danger); font-weight: bold; margin-right: 8px;">[HOT 彻底失效]</span>
+                            <span class="chain-node" style="border: 1px solid var(--purple);">索引项 1 &rarr; (Page 1, Offset 1) [旧版本]</span>
+                            <span class="chain-node" style="border: 1px solid var(--purple); background: #3b0764;">索引项 2 &rarr; (Page 2, Offset 1) [新版本]</span>
+                        </div>
+                        <div class="perf-alert">
+                            <strong>⚠️ 性能劣化 2【写放大 & 索引膨胀 & Index-Only Scan 失效】：</strong><br>
+                            • <strong>写放大</strong>：必须为表上所有索引都插入新索引项；<br>
+                            • <strong>索引膨胀</strong>：B-Tree 分裂变宽变高；<br>
+                            • <strong>Index-Only 优化失效</strong>：数据页含死元组无法标记 <code>all-visible</code>，被迫每次都回表！
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+
+        <!-- ==========================================
+             SLIDE 2: VACUUM 执行流程与两遍全表扫描图解
+             ========================================== -->
+        <div class="slide-page" id="slide-1">
+            <div class="slide-title-bar">
+                <h2><span>PPT 2 / 3: VACUUM 空间回缩全流程（结合数据页与索引的两遍扫描图解）</span></h2>
+                <span class="tag tag-green">Two-Pass Scan 核心流水线</span>
+            </div>
+
+            <div class="vac-flow-grid">
+
+                <!-- 阶段 1 -->
+                <div class="vac-card">
+                    <div class="vac-card-title">
+                        <span>阶段 1: 第 1 遍堆表扫描 (Prune & Freeze)</span>
+                        <span class="tag tag-blue">Heap Pass 1</span>
+                    </div>
+                    <div style="font-size: 13px; color: #cbd5e1;">
+                        扫描 Heap 数据页（利用 VM 跳过全冻结页），获取 Cleanup Lock。对死元组进行页内修剪与事务冻结。
+                    </div>
+                    <div class="mini-diagram-grid">
+                        <div class="mini-box">
+                            <div class="mini-box-title">Heap Page 1 变化</div>
+                            <div style="color: var(--danger);">[擦除数据字节]</div>
+                            <div style="color: #cbd5e1;">页尾 v1, v2, v3 物理擦除，空闲空间回退增加。</div>
+                            <div style="color: var(--warning); margin-top: 4px;">[行指针置 LP_DEAD]</div>
+                            <div style="color: #cbd5e1;">Offset 1, 2, 3 设为 <code>LP_DEAD</code>（门牌号仍需保留）。</div>
+                        </div>
+                        <div class="mini-box">
+                            <div class="mini-box-title">内存 TidStore 收集</div>
+                            <div style="color: var(--primary);">[收集 Dead TIDs]</div>
+                            <div style="background: #000; padding: 4px; border-radius: 4px; margin-top: 4px;">
+                                TidStore: [<br>
+                                &nbsp;&nbsp;(1,1), (1,2), (1,3)<br>
+                                ]
+                            </div>
+                            <div style="font-size: 10px; color: var(--text-sub); margin-top: 2px;">受 maintenance_work_mem 限制</div>
+                        </div>
+                    </div>
+                    <div style="font-size: 12px; color: var(--warning);">
+                        ⚡ 关键原则：此时<strong>绝对不能</strong>将行指针置为 LP_UNUSED，因为外部索引还在指着它们！
+                    </div>
+                </div>
+
+                <!-- 阶段 2 -->
+                <div class="vac-card">
+                    <div class="vac-card-title">
+                        <span>阶段 2: 索引全量清理 (Index Vacuuming)</span>
+                        <span class="tag tag-purple">Index Bulk Delete</span>
+                    </div>
+                    <div style="font-size: 13px; color: #cbd5e1;">
+                        拿着 <code>TidStore</code> 里的死 TID 列表，遍历全表的每个索引，调用 <code>ambulkdelete</code> 批量物理删除。
+                    </div>
+                    <div class="mini-diagram-grid">
+                        <div class="mini-box" style="grid-column: span 2;">
+                            <div class="mini-box-title">B-Tree 索引树变化 (idx_users_id)</div>
+                            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px;">
+                                <span style="background: #000; padding: 4px 8px; border: 1px dashed var(--danger); color: var(--danger); text-decoration: line-through;">
+                                    (id=1, TID=(1,1)) [已删除]
+                                </span>
+                                <span style="background: #000; padding: 4px 8px; border: 1px dashed var(--danger); color: var(--danger); text-decoration: line-through;">
+                                    (id=1, TID=(1,2)) [已删除]
+                                </span>
+                                <span style="background: #000; padding: 4px 8px; border: 1px solid var(--success); color: var(--success);">
+                                    (id=1, TID=(1,4)) [存活项]
+                                </span>
+                            </div>
+                            <div style="color: #cbd5e1; margin-top: 6px;">
+                                • 叶子节点紧凑化，消灭孤儿索引项。<br>
+                                • 支持 <strong>Parallel Vacuum</strong> 并发多进程加速清理。
+                            </div>
+                        </div>
+                    </div>
+                    <div style="font-size: 12px; color: var(--success);">
+                        ⚡ 成果：表上所有索引中已经没有任何指针指向 (1,1), (1,2), (1,3)。
+                    </div>
+                </div>
+
+                <!-- 阶段 3 -->
+                <div class="vac-card">
+                    <div class="vac-card-title">
+                        <span>阶段 3: 第 2 遍堆表扫描 (Heap Reaping)</span>
+                        <span class="tag tag-blue">Heap Pass 2</span>
+                    </div>
+                    <div style="font-size: 13px; color: #cbd5e1;">
+                        重新回到存在死元组的堆数据页，收割死行指针并更新页面元数据。
+                    </div>
+                    <div class="mini-diagram-grid">
+                        <div class="mini-box">
+                            <div class="mini-box-title">Heap Page 1 行指针释放</div>
+                            <div style="color: var(--success);">[LP_DEAD &rarr; LP_UNUSED]</div>
+                            <div style="color: #cbd5e1;">Offset 1, 2, 3 正式转为 <code>LP_UNUSED</code>。</div>
+                            <div style="color: var(--primary); margin-top: 4px;">[门牌号释放完成]</div>
+                            <div style="color: #cbd5e1;">后续全新 <code>INSERT</code> 终于可以安全复用这些 Offset！</div>
+                        </div>
+                        <div class="mini-box">
+                            <div class="mini-box-title">元数据更新 (FSM & VM)</div>
+                            <div style="color: var(--warning);">[更新 FSM]</div>
+                            <div style="color: #cbd5e1;">记录空闲字节，阻止表盲目物理扩张。</div>
+                            <div style="color: var(--success); margin-top: 4px;">[更新 VM]</div>
+                            <div style="color: #cbd5e1;">标记 <code>all-visible</code>，恢复 Index-Only 免回表扫描！</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 阶段 4 -->
+                <div class="vac-card">
+                    <div class="vac-card-title">
+                        <span>阶段 4: 尾部截断与收尾 (Truncate & Meta)</span>
+                        <span class="tag tag-yellow">Physical Truncation</span>
+                    </div>
+                    <div style="font-size: 13px; color: #cbd5e1;">
+                        检查文件末尾是否有连续空页，更新系统统计表与事务冻结上限。
+                    </div>
+                    <div class="mini-diagram-grid">
+                        <div class="mini-box" style="grid-column: span 2;">
+                            <div class="mini-box-title">物理文件截断 (ftruncate)</div>
+                            <div style="color: var(--warning);">
+                                [Page 1 (活跃数据)] &nbsp;&bull;&nbsp; <span style="color: var(--danger); text-decoration: line-through;">[Page 2 (尾部连续空页)]</span> &rarr; 物理释放给 OS
+                            </div>
+                            <div style="color: #cbd5e1; margin-top: 6px;">
+                                • 短暂尝试获取 <code>AccessExclusiveLock</code>，若冲突则优雅放弃避免阻塞业务。<br>
+                                • 推进 <code>pg_class.relfrozenxid</code>，消除 32 位 XID 回卷停机风险。
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+
+
+        <!-- ==========================================
+             SLIDE 3: 核心机制深度专题：HOT 与 Index-Only Scan
+             ========================================== -->
+        <div class="slide-page" id="slide-2">
+            <div class="slide-title-bar">
+                <h2><span>PPT 3 / 3: 核心机制专题：HOT (Heap-Only Tuple) 与 Index-Only Scan</span></h2>
+                <span class="tag tag-purple">性能调优与优化器专题</span>
+            </div>
+
+            <div class="s3-grid">
+
+                <!-- 专题 1：HOT 机制 -->
+                <div class="topic-card">
+                    <div class="topic-header">
+                        <span>专题 1: HOT（Heap-Only Tuple）机制全解析</span>
+                        <span class="tag tag-yellow">解决写放大神器</span>
+                    </div>
+
+                    <div class="diagram-container">
+                        <div style="color: var(--purple); font-weight: bold; margin-bottom: 4px;">【HOT 同页重定向工作图解】</div>
+                        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                            <span class="chain-node" style="border: 1px solid var(--purple);">外部索引 (Key=1)</span>
+                            <span class="chain-arrow">&rarr; TID=(1,1) &rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--warning);">Offset 1 [LP_REDIRECT &rarr; 2]</span>
+                            <span class="chain-arrow">&rarr;</span>
+                            <span class="chain-node" style="border: 1px solid var(--success);">Tuple v2 [HEAP_ONLY]</span>
+                        </div>
+                    </div>
+
+                    <ul class="feature-list">
+                        <li><strong>核心触发条件</strong>：① 未修改任何带索引的列；② 新版本在同页有足够空间容纳。</li>
+                        <li><strong>为什么索引完全不改？</strong> 外部索引永远只存 <code>(Page 1, Offset 1)</code>。当旧版本修剪后，<code>Offset 1</code> 的行指针原地变为 <code>LP_REDIRECT -> 2</code>，硬件级直跳 <code>Offset 2</code>！</li>
+                        <li><strong>链条缩短（Chain Shortening）</strong>：当中间死版本被修剪时，<code>Offset 1</code> 直接改指最新的 <code>Offset 3</code>，中间的 <code>Offset 2</code> 行指针直接变为 <code>LP_UNUSED</code> 彻底回收。</li>
+                        <li><strong>调优秘籍</strong>：高频更新表务必调小 <code>fillfactor</code>（如 70~80%），预留 20~30% 页内空间，保证 100% 命中 HOT 优化。</li>
+                    </ul>
+                </div>
+
+                <!-- 专题 2：Index-Only Scan 与 VM -->
+                <div class="topic-card">
+                    <div class="topic-header">
+                        <span>专题 2: Index-Only Scan 与 Visibility Map (VM)</span>
+                        <span class="tag tag-green">零回表查询机制</span>
+                    </div>
+
+                    <div class="diagram-container">
+                        <div style="color: var(--success); font-weight: bold; margin-bottom: 4px;">【Index-Only Scan 免回表判定流程】</div>
+                        <div style="display: flex; flex-direction: column; gap: 6px;">
+                            <div>1. 查索引获取数据列 &rarr; 取得目标页面号 <code>Page 1</code></div>
+                            <div>2. <strong>检查 VM (Visibility Map)</strong>:
+                                <span style="color: var(--success); font-weight: bold;">[Page 1 = ALL-VISIBLE ?]</span>
+                            </div>
+                            <div style="padding-left: 14px; border-left: 2px solid var(--success);">
+                                🟢 <strong>YES</strong>: 页面上所有元组对所有人可见 &rarr; <span style="color: var(--success); font-weight: bold;">直接返回，0 次回表 I/O！</span><br>
+                                🔴 <strong>NO (膨胀含死元组)</strong>: <span style="color: var(--danger); font-weight: bold;">被迫回表读取 Heap Page 做 MVCC 可见性检查！</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <ul class="feature-list">
+                        <li><strong>数据膨胀如何击垮 Index-Only Scan？</strong> 当表膨胀、死元组未被 VACUUM 清理时，VM 位无法置为 <code>all-visible</code>，原本高性能的覆盖索引扫描直接退化为普通回表扫描。</li>
+                        <li><strong>VM 映射文件的作用</strong>：每个数据页在 VM 仅占 2 个 bit（<code>all-visible</code> 与 <code>all-frozen</code>），极小且常驻内存，是实现快速免回表与 VACUUM 跳页扫描的关键。</li>
+                    </ul>
+                </div>
+
+            </div>
+
+            <!-- 底部总结栏 -->
+            <div style="margin-top: 16px; background: #090d16; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                <div>
+                    <strong style="color: var(--primary);">🛠 生产最佳实践：</strong>
+                    针对高频 DML 表：① 调优 AutoVacuum 限速参数（<code>autovacuum_vacuum_cost_limit = 2000</code>）；② 设置合理 <code>fillfactor</code>；③ 严重膨胀表使用 <code>pg_repack</code> 在线重组。
+                </div>
+                <span class="tag tag-blue">PostgreSQL Architecture Deck</span>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        function switchSlide(index) {
+            const tabs = document.querySelectorAll('.nav-tab');
+            const slides = document.querySelectorAll('.slide-page');
+
+            tabs.forEach((tab, i) => {
+                if (i === index) tab.classList.add('active');
+                else tab.classList.remove('active');
+            });
+
+            slides.forEach((slide, i) => {
+                if (i === index) slide.classList.add('active');
+                else slide.classList.remove('active');
+            });
+        }
+    </script>
+</body>
+</html>
