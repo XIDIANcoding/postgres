@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PostgreSQL 深度可视化：8K Page 布局、MVCC、数据膨胀与 VACUUM 空间回收</title>
+    <style>
+        :root {
+            --bg-primary: #0f172a;
+            --bg-secondary: #1e293b;
+            --bg-tertiary: #334155;
+            --accent-blue: #38bdf8;
+            --accent-green: #4ade80;
+            --accent-red: #f87171;
+            --accent-amber: #fbbf24;
+            --accent-purple: #c084fc;
+            --text-main: #f8fafc;
+            --text-muted: #94a3b8;
+            --border-color: #475569;
+            --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: var(--bg-primary);
+            color: var(--text-main);
+            line-height: 1.6;
+            padding: 24px;
+        }
+
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        header {
+            text-align: center;
+            margin-bottom: 32px;
+            padding: 24px;
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+        }
+
+        header h1 {
+            font-size: 28px;
+            color: var(--accent-blue);
+            margin-bottom: 8px;
+        }
+
+        header p {
+            color: var(--text-muted);
+            font-size: 15px;
+        }
+
+        .section-card {
+            background-color: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 32px;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.25);
+        }
+
+        .section-title {
+            font-size: 20px;
+            font-weight: 600;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            border-bottom: 2px solid var(--border-color);
+            padding-bottom: 10px;
+            color: var(--accent-blue);
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: bold;
+            font-family: var(--font-mono);
+        }
+        .badge-blue { background: rgba(56, 189, 248, 0.2); color: var(--accent-blue); border: 1px solid var(--accent-blue); }
+        .badge-green { background: rgba(74, 222, 128, 0.2); color: var(--accent-green); border: 1px solid var(--accent-green); }
+        .badge-red { background: rgba(248, 113, 113, 0.2); color: var(--accent-red); border: 1px solid var(--accent-red); }
+        .badge-amber { background: rgba(251, 191, 36, 0.2); color: var(--accent-amber); border: 1px solid var(--accent-amber); }
+        .badge-purple { background: rgba(192, 132, 252, 0.2); color: var(--accent-purple); border: 1px solid var(--accent-purple); }
+
+        /* 8K Page Layout Diagram */
+        .page-diagram {
+            display: flex;
+            flex-direction: column;
+            border: 2px solid #60a5fa;
+            border-radius: 8px;
+            background: #090d16;
+            overflow: hidden;
+            margin: 20px 0;
+            font-family: var(--font-mono);
+        }
+
+        .page-header-block {
+            background: #1e3a8a;
+            padding: 12px;
+            border-bottom: 2px dashed #60a5fa;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .page-itemids-block {
+            background: #1e293b;
+            padding: 12px;
+            border-bottom: 2px solid var(--accent-blue);
+        }
+
+        .itemid-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+            gap: 10px;
+            margin-top: 8px;
+        }
+
+        .itemid-cell {
+            background: #0f172a;
+            border: 1px solid var(--border-color);
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-size: 13px;
+        }
+
+        .free-space-block {
+            background: repeating-linear-gradient(
+                45deg,
+                #1e293b,
+                #1e293b 10px,
+                #0f172a 10px,
+                #0f172a 20px
+            );
+            padding: 36px 16px;
+            text-align: center;
+            border-top: 1px dashed var(--accent-green);
+            border-bottom: 1px dashed var(--accent-green);
+            color: var(--accent-green);
+            font-weight: bold;
+            display: flex;
+            justify-content: space-around;
+            align-items: center;
+        }
+
+        .tuple-data-block {
+            background: #1e293b;
+            padding: 12px;
+        }
+
+        .tuple-grid {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            margin-top: 8px;
+        }
+
+        .tuple-row {
+            background: #0f172a;
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            padding: 10px 14px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 13px;
+            transition: all 0.3s;
+        }
+
+        .tuple-row.live { border-left: 4px solid var(--accent-green); }
+        .tuple-row.dead { border-left: 4px solid var(--accent-red); background: rgba(248, 113, 113, 0.05); }
+        .tuple-row.hot-updated { border-left: 4px solid var(--accent-amber); }
+        .tuple-row.hot-only { border-left: 4px solid var(--accent-purple); }
+
+        /* Interactive Simulator Layout */
+        .sim-container {
+            display: grid;
+            grid-template-columns: 360px 1fr;
+            gap: 24px;
+        }
+
+        @media (max-width: 1024px) {
+            .sim-container {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .controls-panel {
+            background: #0f172a;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .step-btn {
+            background: var(--bg-tertiary);
+            color: var(--text-main);
+            border: 1px solid var(--border-color);
+            padding: 12px 16px;
+            border-radius: 8px;
+            text-align: left;
+            cursor: pointer;
+            font-size: 14px;
+            transition: all 0.2s;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .step-btn:hover {
+            background: #475569;
+            border-color: var(--accent-blue);
+        }
+
+        .step-btn.active {
+            background: #1e3a8a;
+            border-color: var(--accent-blue);
+            box-shadow: 0 0 12px rgba(56, 189, 248, 0.3);
+        }
+
+        .step-btn .step-title {
+            font-weight: bold;
+            color: var(--accent-blue);
+        }
+
+        .step-btn .step-desc {
+            font-size: 12px;
+            color: var(--text-muted);
+        }
+
+        .visualization-panel {
+            background: #0f172a;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+        }
+
+        .stats-bar {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 12px;
+        }
+
+        @media (max-width: 640px) {
+            .stats-bar { grid-template-columns: repeat(2, 1fr); }
+        }
+
+        .stat-box {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            padding: 10px;
+            text-align: center;
+        }
+
+        .stat-value {
+            font-size: 18px;
+            font-weight: bold;
+            font-family: var(--font-mono);
+            margin-top: 4px;
+        }
+
+        .explanation-box {
+            background: rgba(56, 189, 248, 0.08);
+            border-left: 4px solid var(--accent-blue);
+            padding: 14px 18px;
+            border-radius: 0 8px 8px 0;
+            font-size: 14px;
+            line-height: 1.7;
+        }
+
+        .sql-box {
+            background: #000;
+            border: 1px solid #334155;
+            padding: 10px 14px;
+            border-radius: 6px;
+            font-family: var(--font-mono);
+            font-size: 13px;
+            color: var(--accent-green);
+        }
+
+        .index-box {
+            background: #1e293b;
+            border: 1px solid #64748b;
+            border-radius: 6px;
+            padding: 12px;
+            font-family: var(--font-mono);
+            font-size: 13px;
+        }
+
+        .index-items {
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-top: 8px;
+        }
+
+        .index-item {
+            background: #0f172a;
+            border: 1px solid var(--accent-purple);
+            padding: 6px 10px;
+            border-radius: 4px;
+        }
+
+        /* VACUUM Phases Flow */
+        .flow-container {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 16px;
+            margin: 20px 0;
+        }
+
+        .flow-step {
+            background: #0f172a;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 16px;
+            position: relative;
+        }
+
+        .flow-step-num {
+            position: absolute;
+            top: -12px;
+            left: 16px;
+            background: var(--accent-blue);
+            color: #000;
+            font-weight: bold;
+            font-size: 12px;
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .flow-step h4 {
+            margin-top: 6px;
+            margin-bottom: 8px;
+            color: var(--accent-blue);
+        }
+
+        .flow-step p {
+            font-size: 13px;
+            color: var(--text-muted);
+        }
+
+        table.info-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 16px 0;
+            font-size: 14px;
+        }
+
+        table.info-table th, table.info-table td {
+            border: 1px solid var(--border-color);
+            padding: 10px 14px;
+            text-align: left;
+        }
+
+        table.info-table th {
+            background: #1e293b;
+            color: var(--accent-blue);
+        }
+
+        table.info-table tr:nth-child(even) {
+            background: rgba(255,255,255,0.02);
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+
+    <header>
+        <h1>PostgreSQL 核心架构图解</h1>
+        <p>8K 数据页物理结构 &bull; MVCC 多版本并发控制 &bull; DML 数据膨胀演进 &bull; VACUUM 空间回收机制</p>
+    </header>
+
+    <!-- SECTION 1: 8KB PAGE LAYOUT -->
+    <div class="section-card">
+        <div class="section-title">
+            <span>1. PostgreSQL 标准 8KB 数据页（Heap Page）物理布局</span>
+            <span class="badge badge-blue">Page Header + ItemId + Tuple Data</span>
+        </div>
+        <p style="color: var(--text-muted); font-size: 14px;">
+            PostgreSQL 数据读写的最小物理单位是 <strong>Page（默认 8192 字节）</strong>。页面采用<strong>“两头向中间对开”</strong>的经典设计：行指针从页头向后排，物理数据从页尾向前堆叠，中间是连续的空闲空间池。
+        </p>
+
+        <div class="page-diagram">
+            <!-- Page Header -->
+            <div class="page-header-block">
+                <div>
+                    <strong>[1] PageHeaderData (固定 24 字节)</strong>
+                    <div style="font-size: 12px; color: #93c5fd; margin-top: 4px;">
+                        包含 LSN, 校验和 (Checksum), 标志位 (flags), <span style="color: #4ade80;">pd_lower (行指针末端)</span>, <span style="color: #fbbf24;">pd_upper (元组数据顶端)</span>, 特殊空间偏移 (pd_special)
+                    </div>
+                </div>
+                <span class="badge badge-blue">0 ~ 23 字节</span>
+            </div>
+
+            <!-- ItemId Array -->
+            <div class="page-itemids-block">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <strong>[2] 行指针数组 (Line Pointer / ItemIdData Array, 每个固定 4 字节) &mdash; 向下生长 ↓</strong>
+                    <span class="badge badge-purple">pd_lower 指针界限</span>
+                </div>
+                <div class="itemid-grid">
+                    <div class="itemid-cell">
+                        <div><strong style="color: var(--accent-blue);">Offset 1 (ItemId[0])</strong></div>
+                        <div style="font-size: 11px; color: var(--text-muted);">flags: LP_NORMAL | off: 8080 | len: 112B</div>
+                        <div style="font-size: 11px; color: var(--accent-green);">指向 Tuple 1 物理起始位置</div>
+                    </div>
+                    <div class="itemid-cell">
+                        <div><strong style="color: var(--accent-blue);">Offset 2 (ItemId[1])</strong></div>
+                        <div style="font-size: 11px; color: var(--text-muted);">flags: LP_REDIRECT | off: 3 (Target Offset)</div>
+                        <div style="font-size: 11px; color: var(--accent-amber);">HOT 重定向至 Offset 3</div>
+                    </div>
+                    <div class="itemid-cell">
+                        <div><strong style="color: var(--accent-blue);">Offset 3 (ItemId[2])</strong></div>
+                        <div style="font-size: 11px; color: var(--text-muted);">flags: LP_DEAD | off: 7960 | len: 120B</div>
+                        <div style="font-size: 11px; color: var(--accent-red);">死元组，等待 VACUUM 删索引</div>
+                    </div>
+                    <div class="itemid-cell" style="border-style: dashed; opacity: 0.6;">
+                        <div><strong style="color: var(--text-muted);">Offset 4 (未分配/LP_UNUSED)</strong></div>
+                        <div style="font-size: 11px; color: var(--text-muted);">可供新 INSERT 复用</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Free Space -->
+            <div class="free-space-block">
+                <div>&darr; pd_lower</div>
+                <div>
+                    <div style="font-size: 16px;">[3] 可用空闲空间池 (Free Space Pool)</div>
+                    <div style="font-size: 12px; font-weight: normal; margin-top: 4px; color: #cbd5e1;">
+                        大小 = pd_upper - pd_lower（新行指针与新数据在此区域相向分配）
+                    </div>
+                </div>
+                <div>&uarr; pd_upper</div>
+            </div>
+
+            <!-- Tuple Data Area -->
+            <div class="tuple-data-block">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <strong>[4] 元组数据区 (Tuple Storage Area, 可变长) &mdash; 向上生长 ↑</strong>
+                    <span class="badge badge-amber">pd_upper 指针界限 (往 8192 字节生长)</span>
+                </div>
+                <div class="tuple-grid">
+                    <div class="tuple-row live">
+                        <div>
+                            <strong>Tuple 1 (Offset 1)</strong>: <code>id=1, name='Alice', balance=100</code>
+                        </div>
+                        <div>
+                            <span class="badge badge-green">LIVE</span>
+                            <span style="font-size: 12px; color: var(--text-muted); margin-left: 8px;">
+                                xmin=100, xmax=0, t_ctid=(1,1)
+                            </span>
+                        </div>
+                    </div>
+                    <div class="tuple-row dead">
+                        <div>
+                            <strong>Tuple 2 (Offset 3)</strong>: <code>id=2, name='Bob', balance=200</code>
+                        </div>
+                        <div>
+                            <span class="badge badge-red">DEAD (DELETED)</span>
+                            <span style="font-size: 12px; color: var(--text-muted); margin-left: 8px;">
+                                xmin=101, xmax=105 (已提交), t_ctid=(1,3)
+                            </span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <table class="info-table">
+            <thead>
+                <tr>
+                    <th>行指针状态 (lp_flags)</th>
+                    <th>物理值</th>
+                    <th>内部行为与作用</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><code>LP_UNUSED</code> (0)</td>
+                    <td>0</td>
+                    <td>空闲槽位。表示该行指针未被占用，任何新的 <code>INSERT</code> 都可以直接分配该序号。</td>
+                </tr>
+                <tr>
+                    <td><code>LP_NORMAL</code> (1)</td>
+                    <td>1</td>
+                    <td>正常占用。<code>lp_off</code> 存储元组在页内的字节偏移量（如 8080），<code>lp_len</code> 为元组字节长度。</td>
+                </tr>
+                <tr>
+                    <td><code>LP_REDIRECT</code> (2)</td>
+                    <td>2</td>
+                    <td><strong>HOT 重定向</strong>。<code>lp_off</code> 不存字节位置，而是直接存储目标的 <code>OffsetNumber</code>（如 3），外部索引无需任何修改直接硬件跳转。</td>
+                </tr>
+                <tr>
+                    <td><code>LP_DEAD</code> (3)</td>
+                    <td>3</td>
+                    <td><strong>死亡待清理</strong>。元组数据已死亡，但外部索引仍记录此 Offset。必须等待 VACUUM 清理对应索引项后，才能降级为 <code>LP_UNUSED</code>。</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <!-- SECTION 2: INTERACTIVE DML, MVCC & BLOAT SIMULATOR -->
+    <div class="section-card">
+        <div class="section-title">
+            <span>2. 交互式全流程演进：DML &rarr; MVCC 膨胀 &rarr; VACUUM 空间回缩</span>
+            <span class="badge badge-amber">点击左侧步骤查看状态演变</span>
+        </div>
+
+        <div class="sim-container">
+            <!-- Controls Panel -->
+            <div class="controls-panel">
+                <button class="step-btn active" onclick="setStep(0)">
+                    <span class="step-title">步骤 1: 初始批量 INSERT</span>
+                    <span class="step-desc">插入 3 条基础记录，生成初始 Page 1</span>
+                </button>
+                <button class="step-btn" onclick="setStep(1)">
+                    <span class="step-title">步骤 2: UPDATE (非 HOT 跨页/索引字段更新)</span>
+                    <span class="step-desc">更新导致新版本产生，死元组开始产生</span>
+                </button>
+                <button class="step-btn" onclick="setStep(2)">
+                    <span class="step-title">步骤 3: 连续 DELETE 与 UPDATE (产生严重膨胀)</span>
+                    <span class="step-desc">大量 Dead Tuples 占满页面，有效数据极稀疏</span>
+                </button>
+                <button class="step-btn" onclick="setStep(3)">
+                    <span class="step-title">步骤 4: VACUUM 阶段 1 (Heap Pruning & Freezing)</span>
+                    <span class="step-desc">页内修剪、冻结 XID，收集 Dead TIDs 到 TidStore</span>
+                </button>
+                <button class="step-btn" onclick="setStep(4)">
+                    <span class="step-title">步骤 5: VACUUM 阶段 2 (Index Vacuuming)</span>
+                    <span class="step-desc">扫描所有索引，批量删除指向 Dead TIDs 的项</span>
+                </button>
+                <button class="step-btn" onclick="setStep(5)">
+                    <span class="step-title">步骤 6: VACUUM 阶段 3 (Heap Reaping) & 空间回缩</span>
+                    <span class="step-desc">LP_DEAD &rarr; LP_UNUSED，更新 FSM & VM，截断尾部空页</span>
+                </button>
+            </div>
+
+            <!-- Visualization Panel -->
+            <div class="visualization-panel">
+                <!-- Live Stats -->
+                <div class="stats-bar">
+                    <div class="stat-box">
+                        <div style="font-size: 12px; color: var(--text-muted);">总物理页面 (Pages)</div>
+                        <div class="stat-value" id="stat-pages" style="color: var(--accent-blue);">1</div>
+                    </div>
+                    <div class="stat-box">
+                        <div style="font-size: 12px; color: var(--text-muted);">活跃元组 (Live Tuples)</div>
+                        <div class="stat-value" id="stat-live" style="color: var(--accent-green);">3</div>
+                    </div>
+                    <div class="stat-box">
+                        <div style="font-size: 12px; color: var(--text-muted);">死元组 (Dead Tuples)</div>
+                        <div class="stat-value" id="stat-dead" style="color: var(--accent-red);">0</div>
+                    </div>
+                    <div class="stat-box">
+                        <div style="font-size: 12px; color: var(--text-muted);">膨胀率 (Bloat Rate)</div>
+                        <div class="stat-value" id="stat-bloat" style="color: var(--accent-amber);">0%</div>
+                    </div>
+                </div>
+
+                <!-- SQL Operation -->
+                <div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 4px;">当前执行的 DML / 管理命令：</div>
+                    <div class="sql-box" id="step-sql">INSERT INTO users (id, name, score) VALUES (1, 'Alice', 100), (2, 'Bob', 200), (3, 'Charlie', 300);</div>
+                </div>
+
+                <!-- Explanation Box -->
+                <div class="explanation-box" id="step-exp">
+                    <strong>MVCC 机制解析：</strong> 初始插入 3 条记录，分配事务 ID <code>xmin = 500</code>，<code>xmax = 0</code>（未被删除）。数据页内分配 3 个行指针 Offset 1, 2, 3，索引记录对应 TID <code>(1,1), (1,2), (1,3)</code>。
+                </div>
+
+                <!-- Visual Index State -->
+                <div class="index-box">
+                    <div style="display: flex; justify-content: space-between;">
+                        <span style="color: var(--accent-purple); font-weight: bold;">外部 B-Tree 索引 (idx_users_id) 当前映射状态：</span>
+                        <span style="color: var(--text-muted); font-size: 11px;">IndexTupleData: {key, TID(page, offset)}</span>
+                    </div>
+                    <div class="index-items" id="index-items-container">
+                        <!-- Dynamic rendered -->
+                    </div>
+                </div>
+
+                <!-- Visual Heap Pages -->
+                <div id="heap-pages-container" style="display: flex; flex-direction: column; gap: 16px;">
+                    <!-- Dynamic rendered -->
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- SECTION 3: VACUUM SPACE RECOVERY FLOW -->
+    <div class="section-card">
+        <div class="section-title">
+            <span>3. VACUUM 空间回缩核心步骤与机制对照</span>
+            <span class="badge badge-green">源码级执行顺序</span>
+        </div>
+
+        <div class="flow-container">
+            <div class="flow-step">
+                <div class="flow-step-num">1</div>
+                <h4>堆表修剪与冻结 (Heap Scan & Pruning)</h4>
+                <p>扫描 Heap 数据页，利用 VM（可见性映射）跳过全冻结页。通过 <code>heap_page_prune_and_freeze</code> 进行 HOT 链修剪，冻结超龄 XID（<code>HEAP_XMIN_FROZEN</code>），将死行指针标记为 <code>LP_DEAD</code> 并将 TID 存入 <code>TidStore</code>（受 <code>maintenance_work_mem</code> 限制）。</p>
+            </div>
+            <div class="flow-step">
+                <div class="flow-step-num">2</div>
+                <h4>索引批量清理 (Index Vacuuming)</h4>
+                <p>调用每个索引的 <code>ambulkdelete</code> 接口，全量扫描索引树。将索引项中匹配 <code>TidStore</code> 的死亡 TID 彻底删除。支持 <strong>Parallel Vacuum</strong> 多进程并发清理不同索引。</p>
+            </div>
+            <div class="flow-step">
+                <div class="flow-step-num">3</div>
+                <h4>堆表行指针收割 (Heap Reaping)</h4>
+                <p>重新访问存在死元组的堆数据页，将 <code>LP_DEAD</code> 正式重置为 <code>LP_UNUSED</code>。只有到了此时，这些行指针序号才能被后续全新 <code>INSERT</code> 安全复用！</p>
+            </div>
+            <div class="flow-step">
+                <div class="flow-step-num">4</div>
+                <h4>空间更新与尾部截断 (Truncate & Meta)</h4>
+                <p>更新 FSM（空闲空间映射）和 VM 状态。若表末尾存在连续全空数据页，尝试获取 <code>AccessExclusiveLock</code> 通过 <code>ftruncate</code> 将物理空间归还 OS，并推进 <code>relfrozenxid</code>。</p>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<script>
+    const stepsData = [
+        {
+            sql: "INSERT INTO users (id, name, score) VALUES (1, 'Alice', 100), (2, 'Bob', 200), (3, 'Charlie', 300);",
+            pages: 1,
+            live: 3,
+            dead: 0,
+            bloat: "0%",
+            exp: "<strong>MVCC 状态：</strong> 事务 <code>txid=500</code> 插入 3 条记录。每条记录的 <code>xmin=500, xmax=0</code>。行指针 Offset 1, 2, 3 均为 <code>LP_NORMAL</code>。索引 <code>idx_users_id</code> 分别指向这 3 个物理地址。页面利用率健康，无膨胀。",
+            index: [
+                { key: "id=1", tid: "(Page 1, Offset 1)", dead: false },
+                { key: "id=2", tid: "(Page 1, Offset 2)", dead: false },
+                { key: "id=3", tid: "(Page 1, Offset 3)", dead: false }
+            ],
+            pagesData: [
+                {
+                    pageNo: 1,
+                    fsm: "5820 字节可用",
+                    vm: "All-Visible: NO, All-Frozen: NO",
+                    itemIds: [
+                        { offset: 1, flag: "LP_NORMAL", detail: "off: 8080 (Tuple 1)" },
+                        { offset: 2, flag: "LP_NORMAL", detail: "off: 7960 (Tuple 2)" },
+                        { offset: 3, flag: "LP_NORMAL", detail: "off: 7840 (Tuple 3)" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 1 (id=1, Alice, 100)", type: "live", xmin: 500, xmax: 0, ctid: "(1,1)" },
+                        { name: "Tuple 2 (id=2, Bob, 200)", type: "live", xmin: 500, xmax: 0, ctid: "(1,2)" },
+                        { name: "Tuple 3 (id=3, Charlie, 300)", type: "live", xmin: 500, xmax: 0, ctid: "(1,3)" }
+                    ]
+                }
+            ]
+        },
+        {
+            sql: "UPDATE users SET score = 150 WHERE id = 1; -- (修改非索引列但产生新版本)",
+            pages: 1,
+            live: 3,
+            dead: 1,
+            bloat: "25%",
+            exp: "<strong>MVCC 更新原理：</strong> PostgreSQL 的 UPDATE 实际上是 <code>DELETE 旧版本 + INSERT 新版本</code>。<br>旧版本 Tuple 1 的 <code>xmax</code> 被标记为 <code>505</code>（更新事务 ID）。新版本 Tuple 1_v2 写入页尾，分配 Offset 4，<code>xmin=505, xmax=0</code>。旧版本 Tuple 1 变成死元组（Dead Tuple），数据膨胀开始累积！",
+            index: [
+                { key: "id=1", tid: "(Page 1, Offset 1) -> (HOT / (1,4))", dead: false },
+                { key: "id=2", tid: "(Page 1, Offset 2)", dead: false },
+                { key: "id=3", tid: "(Page 1, Offset 3)", dead: false }
+            ],
+            pagesData: [
+                {
+                    pageNo: 1,
+                    fsm: "4620 字节可用",
+                    vm: "All-Visible: NO",
+                    itemIds: [
+                        { offset: 1, flag: "LP_NORMAL", detail: "off: 8080 (旧 Tuple 1)" },
+                        { offset: 2, flag: "LP_NORMAL", detail: "off: 7960 (Tuple 2)" },
+                        { offset: 3, flag: "LP_NORMAL", detail: "off: 7840 (Tuple 3)" },
+                        { offset: 4, flag: "LP_NORMAL", detail: "off: 7720 (新 Tuple 1_v2)" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 1 (旧版本: score=100)", type: "dead", xmin: 500, xmax: "505 (已提交)", ctid: "(1,4)" },
+                        { name: "Tuple 1_v2 (新版本: score=150)", type: "live", xmin: 505, xmax: 0, ctid: "(1,4)" },
+                        { name: "Tuple 2 (id=2, Bob, 200)", type: "live", xmin: 500, xmax: 0, ctid: "(1,2)" },
+                        { name: "Tuple 3 (id=3, Charlie, 300)", type: "live", xmin: 500, xmax: 0, ctid: "(1,3)" }
+                    ]
+                }
+            ]
+        },
+        {
+            sql: "DELETE FROM users WHERE id = 2; UPDATE users SET score = 400 WHERE id = 3; -- 大量写入导致跨页扩展",
+            pages: 2,
+            live: 2,
+            dead: 3,
+            bloat: "60% (严重膨胀)",
+            exp: "<strong>数据膨胀形成：</strong><br>1. <code>DELETE id=2</code>：Tuple 2 被标记 <code>xmax=510</code>，数据仍占物理空间，变为死元组。<br>2. 连续更新产生大量垃圾元组，原 Page 1 空间耗尽，系统被迫向 OS 申请新页面 <strong>Page 2</strong> 并追加新版本。<br>3. <strong>性能劣化根源</strong>：此时全表只有 2 条有效数据，却分散在 2 个 8KB 数据页中；全表扫描 I/O 翻倍，Buffer Cache 命中率骤降，Index-Only Scan 因页面含 Dead Tuple 无法标记 All-Visible 而全部退化！",
+            index: [
+                { key: "id=1", tid: "(Page 1, Offset 4)", dead: false },
+                { key: "id=2 (已删)", tid: "(Page 1, Offset 2) [孤儿索引项]", dead: true },
+                { key: "id=3", tid: "(Page 2, Offset 1)", dead: false },
+                { key: "id=3 (旧)", tid: "(Page 1, Offset 3) [孤儿索引项]", dead: true }
+            ],
+            pagesData: [
+                {
+                    pageNo: 1,
+                    fsm: "仅 320 字节空闲 (碎片化)",
+                    vm: "All-Visible: NO (含死元组)",
+                    itemIds: [
+                        { offset: 1, flag: "LP_DEAD", detail: "死行指针 (等待清理)" },
+                        { offset: 2, flag: "LP_DEAD", detail: "死行指针 (等待清理)" },
+                        { offset: 3, flag: "LP_DEAD", detail: "死行指针 (等待清理)" },
+                        { offset: 4, flag: "LP_NORMAL", detail: "Tuple 1_v2 (唯一存活)" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 1 (旧版本)", type: "dead", xmin: 500, xmax: 505, ctid: "(1,4)" },
+                        { name: "Tuple 2 (已删除)", type: "dead", xmin: 500, xmax: 510, ctid: "(1,2)" },
+                        { name: "Tuple 3 (旧版本)", type: "dead", xmin: 500, xmax: 512, ctid: "(2,1)" },
+                        { name: "Tuple 1_v2 (活跃)", type: "live", xmin: 505, xmax: 0, ctid: "(1,4)" }
+                    ]
+                },
+                {
+                    pageNo: 2,
+                    fsm: "7600 字节空闲",
+                    vm: "All-Visible: NO",
+                    itemIds: [
+                        { offset: 1, flag: "LP_NORMAL", detail: "off: 8080 (Tuple 3_v2)" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 3_v2 (新版本: score=400)", type: "live", xmin: 512, xmax: 0, ctid: "(2,1)" }
+                    ]
+                }
+            ]
+        },
+        {
+            sql: "VACUUM users; -- 阶段 1: Heap Scan & Prune & Freeze",
+            pages: 2,
+            live: 2,
+            dead: 3,
+            bloat: "处理中 (TidStore 已收集)",
+            exp: "<strong>VACUUM 阶段 1：</strong><br>1. VACUUM 扫描 Page 1 和 Page 2，获取 Cleanup Lock。<br>2. 识别所有 <code>xmax < OldestXmin</code> 的死元组。<br>3. <strong>页内擦除数据字节</strong>：擦除死元组物理字节，合并空闲空间，但将行指针置为 <strong><code>LP_DEAD</code></strong>。<br>4. <strong>收集 Dead TIDs</strong>：将 <code>(1,1), (1,2), (1,3)</code> 存入 <code>TidStore</code> 内存，准备送往索引阶段清理。<br><em>注意：此时行指针槽位绝对不能释放为 LP_UNUSED，因为外部索引还指着它们！</em>",
+            index: [
+                { key: "id=1", tid: "(Page 1, Offset 4)", dead: false },
+                { key: "id=2 (待清理)", tid: "(Page 1, Offset 2)", dead: true },
+                { key: "id=3", tid: "(Page 2, Offset 1)", dead: false },
+                { key: "id=3 (待清理)", tid: "(Page 1, Offset 3)", dead: true }
+            ],
+            pagesData: [
+                {
+                    pageNo: 1,
+                    fsm: "空间已修剪，但槽位仍为 LP_DEAD",
+                    vm: "All-Visible: NO",
+                    itemIds: [
+                        { offset: 1, flag: "LP_DEAD", detail: "TID 已记录到 TidStore" },
+                        { offset: 2, flag: "LP_DEAD", detail: "TID 已记录到 TidStore" },
+                        { offset: 3, flag: "LP_DEAD", detail: "TID 已记录到 TidStore" },
+                        { offset: 4, flag: "LP_NORMAL", detail: "Tuple 1_v2 (xmin 冻结)" }
+                    ],
+                    tuples: [
+                        { name: "[物理数据已擦除，空间已归还 FreeSpace]", type: "dead", xmin: "-", xmax: "-", ctid: "-" },
+                        { name: "Tuple 1_v2 (score=150)", type: "live", xmin: "FROZEN", xmax: 0, ctid: "(1,4)" }
+                    ]
+                },
+                {
+                    pageNo: 2,
+                    fsm: "7600 字节空闲",
+                    vm: "All-Visible: NO",
+                    itemIds: [
+                        { offset: 1, flag: "LP_NORMAL", detail: "Tuple 3_v2" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 3_v2 (score=400)", type: "live", xmin: "FROZEN", xmax: 0, ctid: "(2,1)" }
+                    ]
+                }
+            ]
+        },
+        {
+            sql: "VACUUM users; -- 阶段 2: Index Vacuuming (批量删除索引项)",
+            pages: 2,
+            live: 2,
+            dead: 0,
+            bloat: "索引已瘦身",
+            exp: "<strong>VACUUM 阶段 2：</strong><br>1. 拿着 <code>TidStore</code> 中收集的死元组列表 <code>[(1,1), (1,2), (1,3)]</code>，扫描全表的每个索引。<br>2. 调用 <code>ambulkdelete</code> 将这些死索引项<strong>彻底从 B-Tree 叶子节点删除</strong>。<br>3. 索引恢复紧凑，B-Tree 页面不再稀疏，索引扫描性能完全恢复！",
+            index: [
+                { key: "id=1", tid: "(Page 1, Offset 4)", dead: false },
+                { key: "id=3", tid: "(Page 2, Offset 1)", dead: false }
+            ],
+            pagesData: [
+                {
+                    pageNo: 1,
+                    fsm: "等待阶段 3 回收槽位",
+                    vm: "All-Visible: NO",
+                    itemIds: [
+                        { offset: 1, flag: "LP_DEAD", detail: "索引项已清除完毕" },
+                        { offset: 2, flag: "LP_DEAD", detail: "索引项已清除完毕" },
+                        { offset: 3, flag: "LP_DEAD", detail: "索引项已清除完毕" },
+                        { offset: 4, flag: "LP_NORMAL", detail: "Tuple 1_v2" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 1_v2 (score=150)", type: "live", xmin: "FROZEN", xmax: 0, ctid: "(1,4)" }
+                    ]
+                },
+                {
+                    pageNo: 2,
+                    fsm: "7600 字节空闲",
+                    vm: "All-Visible: NO",
+                    itemIds: [
+                        { offset: 1, flag: "LP_NORMAL", detail: "Tuple 3_v2" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 3_v2 (score=400)", type: "live", xmin: "FROZEN", xmax: 0, ctid: "(2,1)" }
+                    ]
+                }
+            ]
+        },
+        {
+            sql: "VACUUM users; -- 阶段 3: Heap Reaping & 空间回缩与元数据更新",
+            pages: 2,
+            live: 2,
+            dead: 0,
+            bloat: "0% (空间完全回缩)",
+            exp: "<strong>VACUUM 阶段 3 与空间回收完成：</strong><br>1. <strong>行指针释放</strong>：再次访问 Page 1，将 Offset 1, 2, 3 的 <code>LP_DEAD</code> 正式重置为 <strong><code>LP_UNUSED</code></strong>。此时新 INSERT 终于可以重新复用这几个门牌号！<br>2. <strong>FSM & VM 更新</strong>：将 Page 1 巨大的可用空间记入 FSM；将页面在 VM 中标记为 <code>all-visible</code> 和 <code>all-frozen</code>（Index-Only Scan 优化重新生效！）。<br>3. <strong>尾部截断（Truncation）</strong>：若尾部有全空页面，VACUUM 会调用 <code>ftruncate</code> 将磁盘物理文件缩减还给操作系统！",
+            index: [
+                { key: "id=1", tid: "(Page 1, Offset 4)", dead: false },
+                { key: "id=3", tid: "(Page 2, Offset 1)", dead: false }
+            ],
+            pagesData: [
+                {
+                    pageNo: 1,
+                    fsm: "7900 字节可用 (已更新到 FSM)",
+                    vm: "All-Visible: YES, All-Frozen: YES",
+                    itemIds: [
+                        { offset: 1, flag: "LP_UNUSED", detail: "已释放，可复用" },
+                        { offset: 2, flag: "LP_UNUSED", detail: "已释放，可复用" },
+                        { offset: 3, flag: "LP_UNUSED", detail: "已释放，可复用" },
+                        { offset: 4, flag: "LP_NORMAL", detail: "Tuple 1_v2" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 1_v2 (score=150)", type: "live", xmin: "FROZEN", xmax: 0, ctid: "(1,4)" }
+                    ]
+                },
+                {
+                    pageNo: 2,
+                    fsm: "7600 字节可用",
+                    vm: "All-Visible: YES, All-Frozen: YES",
+                    itemIds: [
+                        { offset: 1, flag: "LP_NORMAL", detail: "Tuple 3_v2" }
+                    ],
+                    tuples: [
+                        { name: "Tuple 3_v2 (score=400)", type: "live", xmin: "FROZEN", xmax: 0, ctid: "(2,1)" }
+                    ]
+                }
+            ]
+        }
+    ];
+
+    function setStep(index) {
+        // update buttons
+        const buttons = document.querySelectorAll('.step-btn');
+        buttons.forEach((btn, idx) => {
+            if (idx === index) btn.classList.add('active');
+            else btn.classList.remove('active');
+        });
+
+        const data = stepsData[index];
+
+        // update stats
+        document.getElementById('stat-pages').innerText = data.pages;
+        document.getElementById('stat-live').innerText = data.live;
+        document.getElementById('stat-dead').innerText = data.dead;
+        document.getElementById('stat-bloat').innerText = data.bloat;
+
+        // update SQL and Exp
+        document.getElementById('step-sql').innerText = data.sql;
+        document.getElementById('step-exp').innerHTML = data.exp;
+
+        // update Indexes
+        const idxContainer = document.getElementById('index-items-container');
+        idxContainer.innerHTML = '';
+        data.index.forEach(item => {
+            const div = document.createElement('div');
+            div.className = 'index-item';
+            if (item.dead) {
+                div.style.borderColor = 'var(--accent-red)';
+                div.style.color = 'var(--accent-red)';
+            }
+            div.innerHTML = `<strong>${item.key}</strong> &rarr; <span style="font-family: var(--font-mono);">${item.tid}</span>`;
+            idxContainer.appendChild(div);
+        });
+
+        // update Heap Pages
+        const heapContainer = document.getElementById('heap-pages-container');
+        heapContainer.innerHTML = '';
+
+        data.pagesData.forEach(p => {
+            const pageDiv = document.createElement('div');
+            pageDiv.className = 'page-diagram';
+
+            let itemIdsHtml = '';
+            p.itemIds.forEach(it => {
+                let badgeClass = 'badge-blue';
+                if (it.flag === 'LP_DEAD') badgeClass = 'badge-red';
+                if (it.flag === 'LP_UNUSED') badgeClass = 'badge-green';
+                if (it.flag === 'LP_REDIRECT') badgeClass = 'badge-amber';
+
+                itemIdsHtml += `
+                    <div class="itemid-cell">
+                        <div><strong style="color: var(--accent-blue);">Offset ${it.offset}</strong> <span class="badge ${badgeClass}">${it.flag}</span></div>
+                        <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">${it.detail}</div>
+                    </div>
+                `;
+            });
+
+            let tuplesHtml = '';
+            p.tuples.forEach(t => {
+                let rowClass = t.type;
+                let badge = t.type === 'live' ? '<span class="badge badge-green">LIVE</span>' : '<span class="badge badge-red">DEAD</span>';
+                tuplesHtml += `
+                    <div class="tuple-row ${rowClass}">
+                        <div><strong>${t.name}</strong></div>
+                        <div>
+                            ${badge}
+                            <span style="font-size: 11px; color: var(--text-muted); margin-left: 8px;">
+                                xmin=${t.xmin}, xmax=${t.xmax}, ctid=${t.ctid}
+                            </span>
+                        </div>
+                    </div>
+                `;
+            });
+
+            pageDiv.innerHTML = `
+                <div class="page-header-block">
+                    <div>
+                        <strong>Heap Page ${p.pageNo}</strong> &bull; <span style="font-size: 12px; color: var(--accent-green);">FSM: ${p.fsm}</span>
+                    </div>
+                    <span class="badge badge-purple">${p.vm}</span>
+                </div>
+                <div class="page-itemids-block">
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">[页头] 行指针数组 (ItemId Array):</div>
+                    <div class="itemid-grid">${itemIdsHtml}</div>
+                </div>
+                <div class="free-space-block" style="padding: 16px;">
+                    <div style="font-size: 13px;">&darr; pd_lower &bull; 空闲空间池 (可向中间生长) &bull; pd_upper &uarr;</div>
+                </div>
+                <div class="tuple-data-block">
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">[页尾] 元组数据区 (Tuple Data Storage):</div>
+                    <div class="tuple-grid">${tuplesHtml}</div>
+                </div>
+            `;
+
+            heapContainer.appendChild(pageDiv);
+        });
+    }
+
+    // Initialize with Step 0
+    setStep(0);
+</script>
+
+</body>
+</html>
