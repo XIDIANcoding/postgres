@@ -1,0 +1,674 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PostgreSQL Buffer Pool 三层管理架构、存储结构与页面查找全景图解</title>
+    <style>
+        :root {
+            --bg-body: #090d16;
+            --bg-card: #121927;
+            --bg-subcard: #1a2336;
+            --bg-terminal: #050811;
+            --border: #2b3954;
+            --border-highlight: #3b82f6;
+            --primary: #38bdf8;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --danger: #f87171;
+            --purple: #c084fc;
+            --text-main: #f8fafc;
+            --text-sub: #94a3b8;
+            --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: var(--bg-body);
+            color: var(--text-main);
+            padding: 24px;
+            line-height: 1.6;
+        }
+
+        .container {
+            max-width: 1440px;
+            margin: 0 auto;
+        }
+
+        /* Header */
+        header {
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 24px;
+            box-shadow: 0 6px 24px rgba(0,0,0,0.4);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 16px;
+        }
+
+        header h1 {
+            font-size: 24px;
+            color: var(--primary);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        header p {
+            color: var(--text-sub);
+            font-size: 14px;
+            margin-top: 4px;
+        }
+
+        /* Section Card */
+        .section-card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 24px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+        }
+
+        .section-title {
+            font-size: 18px;
+            font-weight: 700;
+            color: var(--primary);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 2px solid var(--border);
+            padding-bottom: 12px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+
+        .tag {
+            font-size: 11px;
+            padding: 3px 8px;
+            border-radius: 4px;
+            font-family: var(--font-mono);
+            font-weight: bold;
+        }
+        .tag-blue { background: rgba(56, 189, 248, 0.15); color: var(--primary); border: 1px solid var(--primary); }
+        .tag-green { background: rgba(74, 222, 128, 0.15); color: var(--success); border: 1px solid var(--success); }
+        .tag-yellow { background: rgba(251, 191, 36, 0.15); color: var(--warning); border: 1px solid var(--warning); }
+        .tag-red { background: rgba(248, 113, 113, 0.15); color: var(--danger); border: 1px solid var(--danger); }
+        .tag-purple { background: rgba(192, 132, 252, 0.15); color: var(--purple); border: 1px solid var(--purple); }
+
+        /* 3-Tier Architecture Big Diagram */
+        .arch-container {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            position: relative;
+        }
+
+        .tier-card {
+            background: var(--bg-subcard);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 18px;
+            position: relative;
+            transition: all 0.3s;
+        }
+
+        .tier-card:hover {
+            border-color: var(--primary);
+            box-shadow: 0 0 16px rgba(56, 189, 248, 0.15);
+        }
+
+        .tier-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 12px;
+            border-bottom: 1px solid rgba(255,255,255,0.06);
+            padding-bottom: 8px;
+        }
+
+        .tier-title {
+            font-size: 16px;
+            font-weight: bold;
+            color: var(--primary);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .tier-connector {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 6px 0;
+            color: var(--warning);
+            font-size: 13px;
+            font-family: var(--font-mono);
+            font-weight: bold;
+            gap: 8px;
+        }
+
+        .tier-connector span {
+            background: #000;
+            border: 1px solid var(--border);
+            padding: 2px 10px;
+            border-radius: 12px;
+        }
+
+        /* Grids */
+        .grid-3col {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 16px;
+        }
+        @media (max-width: 1024px) { .grid-3col { grid-template-columns: 1fr; } }
+
+        .grid-2col {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+        }
+        @media (max-width: 960px) { .grid-2col { grid-template-columns: 1fr; } }
+
+        /* Struct Box */
+        .struct-box {
+            background: var(--bg-terminal);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 14px;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            color: #cbd5e1;
+            overflow-x: auto;
+        }
+
+        .struct-box .keyword { color: var(--purple); font-weight: bold; }
+        .struct-box .type { color: var(--primary); }
+        .struct-box .var { color: var(--text-main); }
+        .struct-box .comment { color: var(--text-sub); font-style: italic; }
+        .struct-box .highlight { color: var(--warning); font-weight: bold; }
+
+        /* Memory Mapping Table */
+        table.mapping-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            margin-top: 10px;
+        }
+
+        table.mapping-table th, table.mapping-table td {
+            border: 1px solid var(--border);
+            padding: 10px 12px;
+            text-align: left;
+        }
+
+        table.mapping-table th {
+            background: #0f172a;
+            color: var(--primary);
+        }
+
+        table.mapping-table tr:nth-child(even) {
+            background: rgba(255,255,255,0.02);
+        }
+
+        /* Flow Steps Timeline */
+        .timeline {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .timeline-item {
+            display: grid;
+            grid-template-columns: 120px 1fr;
+            background: var(--bg-subcard);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            overflow: hidden;
+            transition: all 0.2s;
+        }
+
+        @media (max-width: 768px) {
+            .timeline-item { grid-template-columns: 1fr; }
+        }
+
+        .timeline-step-badge {
+            background: #1e293b;
+            border-right: 1px solid var(--border);
+            padding: 14px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            text-align: center;
+        }
+
+        .step-num {
+            font-size: 16px;
+            font-weight: bold;
+            color: var(--primary);
+            font-family: var(--font-mono);
+        }
+
+        .step-tier-label {
+            font-size: 11px;
+            color: var(--text-sub);
+            margin-top: 4px;
+        }
+
+        .timeline-content {
+            padding: 14px 18px;
+            font-size: 13px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .timeline-content strong {
+            color: var(--primary);
+        }
+
+        .code-pill {
+            background: #000;
+            border: 1px solid #334155;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-family: var(--font-mono);
+            color: var(--success);
+            font-size: 11px;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+
+    <!-- Header -->
+    <header>
+        <div>
+            <h1>PostgreSQL Buffer Pool 管理架构深度剖析</h1>
+            <p>三层管理体系 &bull; 核心数据结构 &bull; 内存寻址映射 &bull; 页面查找全流程</p>
+        </div>
+        <div>
+            <span class="tag tag-blue">PostgreSQL Internal Architecture</span>
+            <span class="tag tag-green">Shared Memory Management</span>
+        </div>
+    </header>
+
+    <!-- SECTION 1: 3-TIER ARCHITECTURE OVERVIEW -->
+    <div class="section-card">
+        <div class="section-title">
+            <span>1. Buffer Pool 三层物理与逻辑管理架构全景图</span>
+            <span class="tag tag-blue">寻址索引层 &bull; 控制描述符层 &bull; 物理数据层</span>
+        </div>
+
+        <div class="arch-container">
+
+            <!-- Tier 1: SharedBufHash -->
+            <div class="tier-card" style="border-left: 4px solid var(--purple);">
+                <div class="tier-header">
+                    <div class="tier-title">
+                        <span style="background: var(--purple); color: #000; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px;">1</span>
+                        【第 1 层：寻址索引层】 SharedBufHash (多分区动态哈希表)
+                    </div>
+                    <span class="tag tag-purple">Hash Table (128 Partitions)</span>
+                </div>
+                <div style="font-size: 13px; color: var(--text-sub); margin-bottom: 10px;">
+                    <strong>核心职责：</strong> 将磁盘页面的全局唯一物理坐标（<code>BufferTag</code>）快速定位并映射到内存中的槽位号（<code>buf_id</code>）。
+                </div>
+                <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+                    <div style="background: var(--bg-terminal); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border); font-family: var(--font-mono); font-size: 12px; flex: 1;">
+                        <strong style="color: var(--primary);">Key (BufferTag):</strong> { spcOid, dbOid, relNumber, forkNum, blockNum }
+                    </div>
+                    <div style="background: var(--bg-terminal); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border); font-family: var(--font-mono); font-size: 12px;">
+                        <strong style="color: var(--success);">Value:</strong> <code>buf_id</code> (取值 0 ~ NBuffers - 1)
+                    </div>
+                    <div style="background: var(--bg-terminal); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border); font-family: var(--font-mono); font-size: 12px;">
+                        <strong style="color: var(--warning);">锁机制:</strong> 128 个独立 <code>BufMappingPartitionLock</code> (LWLock)
+                    </div>
+                </div>
+            </div>
+
+            <!-- Connector 1 -> 2 -->
+            <div class="tier-connector">
+                <span>↓ 查表得到 buf_id (0 ~ NBuffers-1) 数组下标直接定位 ↓</span>
+            </div>
+
+            <!-- Tier 2: BufferDescriptors -->
+            <div class="tier-card" style="border-left: 4px solid var(--primary);">
+                <div class="tier-header">
+                    <div class="tier-title">
+                        <span style="background: var(--primary); color: #000; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px;">2</span>
+                        【第 2 层：控制描述符层】 BufferDescriptors[] (连续数组)
+                    </div>
+                    <span class="tag tag-blue">Control Header Array (64 Bytes Aligned)</span>
+                </div>
+                <div style="font-size: 13px; color: var(--text-sub); margin-bottom: 10px;">
+                    <strong>核心职责：</strong> 缓冲槽位的“安全门禁与生命周期控制中枢”。管理 Pin 引用计数、并发读写锁、时钟淘汰热度与 I/O 状态。
+                </div>
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;">
+                    <div style="background: var(--bg-terminal); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 12px;">
+                        <strong style="color: var(--primary);">• tag:</strong> 当前槽位装载的物理页 Tag
+                    </div>
+                    <div style="background: var(--bg-terminal); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 12px;">
+                        <strong style="color: var(--warning);">• state (32位原子):</strong> refcount + usage_count + Flags
+                    </div>
+                    <div style="background: var(--bg-terminal); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 12px;">
+                        <strong style="color: var(--danger);">• content_lock (LWLock):</strong> 控制 8KB 数据的并发读写
+                    </div>
+                    <div style="background: var(--bg-terminal); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 12px;">
+                        <strong style="color: var(--success);">• freeNext:</strong> Freelist 空闲链表指针
+                    </div>
+                </div>
+            </div>
+
+            <!-- Connector 2 -> 3 -->
+            <div class="tier-connector">
+                <span>↓ 基地址偏移计算: BufferBlocks + ((Size) buf_id) * 8192 ↓</span>
+            </div>
+
+            <!-- Tier 3: BufferBlocks -->
+            <div class="tier-card" style="border-left: 4px solid var(--success);">
+                <div class="tier-header">
+                    <div class="tier-title">
+                        <span style="background: var(--success); color: #000; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px;">3</span>
+                        【第 3 层：物理数据存储层】 BufferBlocks (连续物理 8KB 大内存)
+                    </div>
+                    <span class="tag tag-green">Actual Data Pages (NBuffers × 8192B)</span>
+                </div>
+                <div style="font-size: 13px; color: var(--text-sub); margin-bottom: 10px;">
+                    <strong>核心职责：</strong> 真正存放磁盘数据页的原始内存副本，供执行器进行元组读取、插入和修改。
+                </div>
+                <div style="background: var(--bg-terminal); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-family: var(--font-mono); font-size: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                    <span>[PageHeaderData (24B)]</span>
+                    <span style="color: var(--primary);">[ItemId Array (行指针数组)] ↓</span>
+                    <span style="color: var(--success); border: 1px dashed var(--success); padding: 2px 6px;">[空闲空间池 (Free Space)]</span>
+                    <span style="color: var(--warning);">↑ [Tuple Data (元组数据存储区)]</span>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    <!-- SECTION 2: STORAGE STRUCTURES & DETAILS -->
+    <div class="section-card">
+        <div class="section-title">
+            <span>2. 三层核心数据存储结构定义（源码级拆解）</span>
+            <span class="tag tag-yellow">src/include/storage/buf_internals.h</span>
+        </div>
+
+        <div class="grid-3col">
+            <!-- Struct 1 -->
+            <div>
+                <div style="font-weight: bold; color: var(--primary); margin-bottom: 6px; font-size: 13px;">
+                    【第 1 层数据结构】 BufferTag & 哈希条目
+                </div>
+                <div class="struct-box">
+<span class="comment">/* 磁盘块全球唯一物理坐标 (20 Bytes) */</span>
+<span class="keyword">typedef struct</span> <span class="type">buftag</span> {
+    <span class="type">Oid</span>           <span class="var">spcOid</span>;    <span class="comment">// 表空间 OID</span>
+    <span class="type">Oid</span>           <span class="var">dbOid</span>;     <span class="comment">// 数据库 OID</span>
+    <span class="type">RelFileNumber</span> <span class="var">relNumber</span>; <span class="comment">// 表物理文件号</span>
+    <span class="type">ForkNumber</span>    <span class="var">forkNum</span>;   <span class="comment">// 0:MAIN, 1:FSM, 2:VM</span>
+    <span class="type">BlockNumber</span>   <span class="var">blockNum</span>;  <span class="comment">// 第几个 8K Block</span>
+} <span class="type">BufferTag</span>;
+
+<span class="comment">/* SharedBufHash 哈希条目 (24 Bytes) */</span>
+<span class="keyword">typedef struct</span> {
+    <span class="type">BufferTag</span>     <span class="var">key</span>;       <span class="comment">// 查找键 (Tag)</span>
+    <span class="type">int</span>           <span class="var">id</span>;        <span class="comment">// 对应 buf_id (0~N-1)</span>
+} <span class="type">BufferLookupEnt</span>;
+                </div>
+            </div>
+
+            <!-- Struct 2 -->
+            <div>
+                <div style="font-weight: bold; color: var(--primary); margin-bottom: 6px; font-size: 13px;">
+                    【第 2 层数据结构】 BufferDesc 描述符
+                </div>
+                <div class="struct-box">
+<span class="comment">/* 槽位控制头 (对齐到 64 字节 CacheLine) */</span>
+<span class="keyword">typedef struct</span> <span class="type">BufferDesc</span> {
+    <span class="type">BufferTag</span>        <span class="var">tag</span>;        <span class="comment">// 装载的页面身份</span>
+    <span class="type">int</span>              <span class="var">buf_id</span>;     <span class="comment">// 槽位号 (0~N-1)</span>
+    <span class="type">pg_atomic_uint32</span> <span class="highlight">state</span>;      <span class="comment">// 32位原子核心状态</span>
+    <span class="type">int</span>              <span class="var">wait_backend_pgprocno</span>;
+    <span class="type">int</span>              <span class="var">freeNext</span>;   <span class="comment">// Freelist 链指针</span>
+    <span class="type">LWLock</span>           <span class="highlight">content_lock</span>;<span class="comment">// 8K内容读写锁</span>
+} <span class="type">BufferDesc</span>;
+
+<span class="comment">/* 32位 state 原子变量位布局: */</span>
+<span class="comment">// • bit 0~18 : refcount (Pin 引用计数)</span>
+<span class="comment">// • bit 19~21: usage_count (时钟热度 0~5)</span>
+<span class="comment">// • bit 22   : BM_LOCKED (自旋锁)</span>
+<span class="comment">// • bit 23   : BM_DIRTY (脏页需刷盘)</span>
+<span class="comment">// • bit 24   : BM_VALID (数据有效)</span>
+<span class="comment">// • bit 26   : BM_IO_IN_PROGRESS (IO中)</span>
+                </div>
+            </div>
+
+            <!-- Struct 3 -->
+            <div>
+                <div style="font-weight: bold; color: var(--primary); margin-bottom: 6px; font-size: 13px;">
+                    【第 3 层数据结构】 8KB 数据物理页
+                </div>
+                <div class="struct-box">
+<span class="comment">/* 物理内存大数组 (连续 NBuffers * 8192B) */</span>
+<span class="type">char</span> *<span class="var">BufferBlocks</span>;
+
+<span class="comment">/* 每个 8KB Page 的内存组织 (bufpage.h): */</span>
+<span class="keyword">typedef struct</span> <span class="type">PageHeaderData</span> {
+    <span class="type">PageXLogRecPtr</span> <span class="var">pd_lsn</span>;      <span class="comment">// WAL LSN</span>
+    <span class="type">uint16</span>         <span class="var">pd_checksum</span>; <span class="comment">// 页面校验和</span>
+    <span class="type">uint16</span>         <span class="var">pd_flags</span>;    <span class="comment">// 全可见等标志位</span>
+    <span class="type">LocationIndex</span>  <span class="var">pd_lower</span>;    <span class="comment">// 行指针末端(↓)</span>
+    <span class="type">LocationIndex</span>  <span class="var">pd_upper</span>;    <span class="comment">// 元组顶端(↑)</span>
+    <span class="type">LocationIndex</span>  <span class="var">pd_special</span>;  <span class="comment">// 特殊区偏移</span>
+} <span class="type">PageHeaderData</span>;
+
+<span class="comment">/* 行指针 (4 字节 ItemIdData): */</span>
+<span class="comment">// • lp_off (15位) + lp_flags (2位) + lp_len (15位)</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- SECTION 3: MAPPING INFORMATION & WHY BUFFERDESC -->
+    <div class="section-card">
+        <div class="section-title">
+            <span>3. 页面存储的多级映射关系与四大安全屏障</span>
+            <span class="tag tag-green">Mapping Information & Safety Gate</span>
+        </div>
+
+        <div class="grid-2col">
+            <!-- Mapping Info Table -->
+            <div>
+                <div style="font-weight: bold; color: var(--primary); margin-bottom: 6px; font-size: 13px;">
+                    页面存储的多级地址映射矩阵
+                </div>
+                <table class="mapping-table">
+                    <thead>
+                        <tr>
+                            <th>转换级别</th>
+                            <th>输入信息</th>
+                            <th>转换方法 / 公式</th>
+                            <th>输出结果</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td><strong>Level 1 (全局&rarr;槽位)</strong></td>
+                            <td><code>BufferTag</code> (库/表/块号)</td>
+                            <td><code>BufTableLookup(tag, hash)</code></td>
+                            <td><code>buf_id</code> (0 ~ N-1)</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Level 2 (槽位&rarr;控制头)</strong></td>
+                            <td><code>buf_id</code></td>
+                            <td><code>&BufferDescriptors[buf_id]</code></td>
+                            <td><code>BufferDesc*</code> (64B 控制结构)</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Level 3 (槽位&rarr;8K内存)</strong></td>
+                            <td><code>buf_id</code></td>
+                            <td><code>BufferBlocks + (Size)buf_id * 8192</code></td>
+                            <td><code>char* (Page)</code> (8KB 数据首地址)</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Level 4 (页内&rarr;元组)</strong></td>
+                            <td><code>OffsetNumber</code> (门牌号)</td>
+                            <td><code>ItemId[offset - 1]->lp_off</code></td>
+                            <td><code>HeapTupleHeader</code> (物理元组)</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <!-- Why BufferDesc -->
+            <div>
+                <div style="font-weight: bold; color: var(--danger); margin-bottom: 6px; font-size: 13px;">
+                    为什么不能直接用 buf_id 读写 BufferBlocks？（4 大核心安全屏障）
+                </div>
+                <div style="background: var(--bg-subcard); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12.5px; display: flex; flex-direction: column; gap: 8px;">
+                    <div>
+                        <strong style="color: var(--primary);">① 防“地基被抽走” (Pin / refcount 机制)：</strong> 若直接读数据，后台 Clock-Sweep 时钟淘汰可能并发把该槽位淘汰给其他表！必须先在 <code>BufferDesc</code> 原子自增 <code>refcount++</code>（Pin 锁定）。
+                    </div>
+                    <div>
+                        <strong style="color: var(--danger);">② 8KB 内存并发读写一致性 (content_lock)：</strong> 8192 字节无法硬件级原子读写。修改元组时必须加 <code>LWLock (LW_EXCLUSIVE)</code>，读取时加 <code>LW_SHARED</code>。
+                    </div>
+                    <div>
+                        <strong style="color: var(--warning);">③ 并发 I/O 拦截 (BM_IO_IN_PROGRESS)：</strong> 当新页正在从磁盘读入（需耗时数毫秒）时，并发查询检查 <code>state</code> 发现正在 I/O，自动挂起休眠，防止读到未完成的垃圾内存。
+                    </div>
+                    <div>
+                        <strong style="color: var(--success);">④ 高效脏页与刷盘管理 (BM_DIRTY)：</strong> Checkpointer 和 BgWriter 仅需极速扫描轻量的 <code>BufferDescriptors[]</code>，无需扫描巨大昂贵的 <code>BufferBlocks</code>。
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- SECTION 4: REAL-WORLD PAGE READ PATH -->
+    <div class="section-card">
+        <div class="section-title">
+            <span>4. 实战演练：一个真实读页面的三层协同执行全流程</span>
+            <span class="tag tag-purple">Step-by-Step Read Execution Path</span>
+        </div>
+
+        <div style="font-size: 13px; color: var(--text-sub); margin-bottom: 14px;">
+            <strong>案例场景：</strong> 执行引擎执行 <code>SELECT * FROM orders WHERE id = 100</code>，需要读取表 <code>orders</code> 的 <strong>第 42 号数据块（Block 42）</strong>。
+        </div>
+
+        <div class="timeline">
+
+            <!-- Step 1 -->
+            <div class="timeline-item">
+                <div class="timeline-step-badge">
+                    <div class="step-num">Step 1</div>
+                    <div class="step-tier-label">输入与构造</div>
+                </div>
+                <div class="timeline-content">
+                    <div><strong>构建全局唯一的物理坐标标识 (BufferTag)</strong></div>
+                    <div>执行引擎调用 <span class="code-pill">InitBufferTag(&tag, &rel->rd_locator, MAIN_FORKNUM, blockNum=42)</span>。</div>
+                    <div style="font-size: 11.5px; color: var(--text-sub);">
+                        得到坐标：<code>{ spcOid: 1663 (默认表空间), dbOid: 13000 (当前库), relNumber: 16384 (orders表文件), forkNum: 0 (主文件), blockNum: 42 }</code>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Step 2 -->
+            <div class="timeline-item">
+                <div class="timeline-step-badge">
+                    <div class="step-num">Step 2</div>
+                    <div class="step-tier-label">第 1 层寻址</div>
+                </div>
+                <div class="timeline-content">
+                    <div><strong>计算 Hash 值并获取分区轻量锁 (Partition Lock)</strong></div>
+                    <div>调用 <span class="code-pill">hashCode = BufTableHashCode(&tag)</span>，对 128 取模定位分区。</div>
+                    <div>调用 <span class="code-pill">partitionLock = BufMappingPartitionLock(hashCode)</span>，获取共享读锁 <span class="code-pill">LWLockAcquire(partitionLock, LW_SHARED)</span>。</div>
+                </div>
+            </div>
+
+            <!-- Step 3 -->
+            <div class="timeline-item">
+                <div class="timeline-step-badge">
+                    <div class="step-num">Step 3</div>
+                    <div class="step-tier-label">第 1 层 &rarr; 第 2 层</div>
+                </div>
+                <div class="timeline-content">
+                    <div><strong>查 SharedBufHash 表并 Pin 锁定 BufferDesc</strong></div>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 4px;">
+                        <div style="background: var(--bg-terminal); padding: 8px; border-radius: 6px; border-left: 3px solid var(--success);">
+                            <strong style="color: var(--success);">分支 A：命中缓存 (Cache Hit)</strong><br>
+                            • 查表返回 <span class="code-pill">buf_id = 88</span>；<br>
+                            • 取描述符 <span class="code-pill">bdesc = &BufferDescriptors[88]</span>；<br>
+                            • <strong>原子操作 Pin 锁定</strong>：<code>state.refcount++, state.usage_count++</code>；<br>
+                            • <strong>释放分区锁</strong>：<span class="code-pill">LWLockRelease(partitionLock)</span>。
+                        </div>
+                        <div style="background: var(--bg-terminal); padding: 8px; border-radius: 6px; border-left: 3px solid var(--danger);">
+                            <strong style="color: var(--danger);">分支 B：未命中缓存 (Cache Miss / I/O)</strong><br>
+                            • 查表返回 <code>-1</code> &rarr; 释放分区共享锁；<br>
+                            • 调 <span class="code-pill">StrategyGetBuffer()</span> 时钟扫描淘汰挑出牺牲槽位 (如 88)；<br>
+                            • 获取分区排他锁，在 Hash 表建立 <code>Tag &rarr; 88</code> 映射；<br>
+                            • 标 <code>BM_IO_IN_PROGRESS</code>，从磁盘物理读 8KB 填入内存。
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Step 4 -->
+            <div class="timeline-item">
+                <div class="timeline-step-badge">
+                    <div class="step-num">Step 4</div>
+                    <div class="step-tier-label">第 2 层 &rarr; 第 3 层</div>
+                </div>
+                <div class="timeline-content">
+                    <div><strong>加内容读锁 (content_lock) 并计算 8KB 物理数据首地址</strong></div>
+                    <div>加 8KB 数据内容共享读锁：<span class="code-pill">LWLockAcquire(&bdesc->content_lock, LW_SHARED)</span>。</div>
+                    <div><strong>通过常数时间算术运算直接定位数据内存</strong>：<span class="code-pill">char *page = BufferBlocks + ((Size) 88) * 8192</span>。</div>
+                </div>
+            </div>
+
+            <!-- Step 5 -->
+            <div class="timeline-item">
+                <div class="timeline-step-badge">
+                    <div class="step-num">Step 5</div>
+                    <div class="step-tier-label">第 3 层数据读取</div>
+                </div>
+                <div class="timeline-content">
+                    <div><strong>解析 8KB Page 数据区并提取元组</strong></div>
+                    <div>执行引擎读取 <code>page</code> 中的 <code>PageHeaderData</code>，根据索引返回的 <code>OffsetNumber = 3</code>，读取 <code>ItemId[2]</code> 取得 <code>lp_off</code>，在页尾物理字节中提取出目标订单元组。</div>
+                </div>
+            </div>
+
+            <!-- Step 6 -->
+            <div class="timeline-item">
+                <div class="timeline-step-badge">
+                    <div class="step-num">Step 6</div>
+                    <div class="step-tier-label">收尾与解绑</div>
+                </div>
+                <div class="timeline-content">
+                    <div><strong>释放内容锁与 Pin 引用计数</strong></div>
+                    <div>调用 <span class="code-pill">LWLockRelease(&bdesc->content_lock)</span> 释放数据读锁。</div>
+                    <div>调用 <span class="code-pill">UnpinBuffer(bdesc)</span>，原子递减 <code>state.refcount--</code>。本次页面读取圆满结束！</div>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+</div>
+
+</body>
+</html>
